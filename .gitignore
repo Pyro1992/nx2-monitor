@@ -1,0 +1,7 @@
+build_switch2/
+build/
+out/
+*.ovl
+*.elf
+*.nacp
+*.map
