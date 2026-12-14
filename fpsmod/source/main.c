@@ -17,6 +17,10 @@
 // The counts sit in Nx2FpsBlock, first in this module's data, where NX2 Monitor finds
 // them through RO's ro:dmnt (by the magic at the start of the region).
 //
+// Built with -mbranch-protection=standard: a Switch 2 game's code runs with BTI, so the
+// game's indirect calls into the wrappers need a landing pad (bti c / paciasp) at their
+// start, or they fault (Zelda TotK crashed at its start without them).
+//
 // The attach part is kaiHEN's attach.c (GPL-2.0, ouncebrew); so is this file.
 #include <string.h>
 #include <switch/types.h>
@@ -313,14 +317,17 @@ static void findModules(void) {
         MemoryInfo mi;
         u32 pi;
         if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) break;
-        if (mi.type == MemType_CodeStatic && mi.perm == Perm_Rx) {
+        // A module's text: read-execute, whatever state the kernel calls it (the
+        // Switch 2's may differ from Switch 1's CodeStatic). parseModule checks MOD0.
+        if ((mi.perm & 7) == Perm_Rx && mi.type != MemType_Unmapped) {
             // the module's whole range: its text, then rodata and data, up to the next gap
             u64 end = mi.addr + mi.size;
             for (int j = 0; j < 8; j++) {
                 MemoryInfo n;
                 if (R_FAILED(svcQueryMemory(&n, &pi, end))) break;
-                if (n.type != MemType_CodeStatic && n.type != MemType_CodeMutable) break;
-                if (n.perm == Perm_Rx) break;   // the next module's text, mapped right after
+                if (n.type == MemType_Unmapped || (n.perm & 7) == Perm_None) break;
+                if ((n.perm & 7) == Perm_Rx) break;   // the next module's text, mapped right after
+                if ((n.perm & Perm_X) || n.size > 0x40000000) break;
                 end = n.addr + n.size;
             }
             if (parseModule(mi.addr, end, &s_mods[s_nmods])) s_nmods++;

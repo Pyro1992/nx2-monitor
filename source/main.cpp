@@ -197,7 +197,14 @@ u64 findBlock(Handle proc) {
         if ((mi.perm & Perm_R) && mi.size >= sizeof(Nx2FpsBlock) && mi.type != MemType_Unmapped) {
             if (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable) code++;
             char magic[8];
-            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic)))) {
+            const Result rrc = kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic));
+            if (R_FAILED(rrc) && (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable) && code <= 3)
+                logLine("fps: read 0x%lx (type %u perm %u size 0x%lx): rc=0x%x", mi.addr, mi.type, mi.perm, mi.size, rrc);
+            if (R_SUCCEEDED(rrc) && code <= 40 && mi.type == MemType_CodeMutable)
+                logLine("fps: 0x%lx type %u perm %u size 0x%lx: %02x%02x%02x%02x%02x%02x%02x%02x", mi.addr, mi.type,
+                        mi.perm, mi.size, (u8)magic[0], (u8)magic[1], (u8)magic[2], (u8)magic[3], (u8)magic[4],
+                        (u8)magic[5], (u8)magic[6], (u8)magic[7]);
+            if (R_SUCCEEDED(rrc)) {
                 read++;
                 if (std::memcmp(magic, NX2FPS_MAGIC, sizeof(magic)) == 0) {
                     logLine("fps: block at 0x%lx, type %u perm %u (%d regions looked at)", mi.addr,
