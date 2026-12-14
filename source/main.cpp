@@ -186,10 +186,30 @@ char g_scanInfo[64] = "";   // what the last search saw, shown with "Modul fehlt
 u64 findBlock(Handle proc) {
     // Every readable region is looked at (not only CodeMutable): RO reads code and data,
     // and refuses the rest, which costs one request each.
+    // The heap (thousands of regions in some games: OoT's lies before its code), the alias
+    // and the stack regions hold no module: each is passed in one step.
+    struct { u64 start, end; } skip[3] = {};
+    const u32 kinds[3][2] = {{InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
+                             {InfoType_AliasRegionAddress, InfoType_AliasRegionSize},
+                             {InfoType_StackRegionAddress, InfoType_StackRegionSize}};
+    for (int i = 0; i < 3; i++) {
+        u64 a = 0, sz = 0;
+        if (R_SUCCEEDED(svcGetInfo(&a, kinds[i][0], proc, 0)) && R_SUCCEEDED(svcGetInfo(&sz, kinds[i][1], proc, 0)))
+            skip[i] = {a, a + sz};
+    }
+    logLine("fps: heap 0x%lx-0x%lx alias 0x%lx-0x%lx stack 0x%lx-0x%lx", skip[0].start, skip[0].end,
+            skip[1].start, skip[1].end, skip[2].start, skip[2].end);
     u64 addr = 0;
     int regions = 0, code = 0, read = 0;
     int types[32] = {};
     for (int guard = 0; guard < 4096; guard++) {
+        bool jumped = false;
+        for (const auto& r : skip)
+            if (r.end > r.start && addr >= r.start && addr < r.end) {
+                addr = r.end;
+                jumped = true;
+            }
+        if (jumped && addr == 0) break;
         MemoryInfo mi{};
         if (R_FAILED(kaihenQueryApplicationMemory(&g_fps.ro, proc, addr, &mi))) break;
         regions++;

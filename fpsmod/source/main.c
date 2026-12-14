@@ -311,9 +311,25 @@ static const char* symName(const Module* m, u32 idx) {
 
 /// The modules mapped in this process: each starts a CodeStatic read-execute region.
 static void findModules(void) {
+    // the heap, alias and stack regions hold no module: each is passed in one step
+    u64 skip[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+    static const u32 kinds[3][2] = {{InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
+                                    {InfoType_AliasRegionAddress, InfoType_AliasRegionSize},
+                                    {InfoType_StackRegionAddress, InfoType_StackRegionSize}};
+    for (int i = 0; i < 3; i++) {
+        u64 a = 0, sz = 0;
+        if (R_SUCCEEDED(svcGetInfo(&a, kinds[i][0], CUR_PROCESS_HANDLE, 0)) &&
+            R_SUCCEEDED(svcGetInfo(&sz, kinds[i][1], CUR_PROCESS_HANDLE, 0))) {
+            skip[i][0] = a;
+            skip[i][1] = a + sz;
+        }
+    }
     u64 addr = 0;
     s_nmods = 0;
     for (int guard = 0; guard < 4096 && s_nmods < MAX_MODULES; guard++) {
+        for (int i = 0; i < 3; i++)
+            if (skip[i][1] > skip[i][0] && addr >= skip[i][0] && addr < skip[i][1]) addr = skip[i][1];
+        if (addr == 0 && guard) break;
         MemoryInfo mi;
         u32 pi;
         if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) break;
