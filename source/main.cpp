@@ -181,27 +181,42 @@ void fpsClose() {
     g_fps.roOpen = false;
 }
 
+char g_scanInfo[64] = "";   // what the last search saw, shown with "Modul fehlt"
+
 u64 findBlock(Handle proc) {
+    // Every readable region is looked at (not only CodeMutable): RO reads code and data,
+    // and refuses the rest, which costs one request each.
     u64 addr = 0;
-    int regions = 0, mutableRegions = 0;
+    int regions = 0, code = 0, read = 0;
+    int types[32] = {};
     for (int guard = 0; guard < 4096; guard++) {
         MemoryInfo mi{};
         if (R_FAILED(kaihenQueryApplicationMemory(&g_fps.ro, proc, addr, &mi))) break;
         regions++;
-        if (mi.type == MemType_CodeMutable && (mi.perm & Perm_R) && mi.size >= sizeof(Nx2FpsBlock)) {
-            mutableRegions++;
+        if ((mi.type & 0xff) < 32 && (mi.perm & Perm_R)) types[mi.type & 0xff]++;
+        if ((mi.perm & Perm_R) && mi.size >= sizeof(Nx2FpsBlock) && mi.type != MemType_Unmapped) {
+            if (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable) code++;
             char magic[8];
-            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic))) &&
-                std::memcmp(magic, NX2FPS_MAGIC, sizeof(magic)) == 0) {
-                logLine("fps: block at 0x%lx (%d regions looked at)", mi.addr, regions);
-                return mi.addr;
+            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic)))) {
+                read++;
+                if (std::memcmp(magic, NX2FPS_MAGIC, sizeof(magic)) == 0) {
+                    logLine("fps: block at 0x%lx, type %u perm %u (%d regions looked at)", mi.addr,
+                            mi.type, mi.perm, regions);
+                    g_scanInfo[0] = 0;
+                    return mi.addr;
+                }
             }
         }
         const u64 next = mi.addr + mi.size;
         if (next <= addr || next == 0) break;
         addr = next;
     }
-    logLine("fps: no block (%d regions, %d code data)", regions, mutableRegions);
+    std::snprintf(g_scanInfo, sizeof(g_scanInfo), "%d Ber., %d Code, %d gelesen", regions, code, read);
+    char t[160];
+    int n = 0;
+    for (int i = 0; i < 32 && n < (int)sizeof(t) - 12; i++)
+        if (types[i]) n += std::snprintf(t + n, sizeof(t) - n, " %d:%d", i, types[i]);
+    logLine("fps: no block (%d regions, %d code, %d read; readable types%s)", regions, code, read, t);
     return 0;
 }
 
@@ -376,7 +391,7 @@ std::string fpsText(const Stats& s) {
     switch (s.fps) {
         case Stats::Fps::NoGame: return "kein Spiel";
         case Stats::Fps::NoProcess: return "kein Zugriff (attach?)";
-        case Stats::Fps::NoModule: return "Modul fehlt";
+        case Stats::Fps::NoModule: return g_scanInfo[0] ? fmt("Modul fehlt (%s)", g_scanInfo) : "Modul fehlt";
         case Stats::Fps::Waiting: return fmt("wartet (Status %02x)", s.fpsStatus);
         case Stats::Fps::Ok: break;
     }
