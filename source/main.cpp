@@ -2,9 +2,14 @@
 //
 // It shows what any process with system services can read, for whatever game runs:
 // clocks (clkrst), CPU load per core (idle ticks), temperatures (ts), fan, battery (psm),
-// RAM of the system pools, handheld/TV and the running title. Each value is read
+// handheld/TV and the running title. Each value is read
 // best-effort: a service the overlay cannot reach shows "-" and is not asked again.
 // FPS and frame times are not here: they can only be measured inside the game.
+//
+// The overlay runs in nx-ovlloader's process, which kaiHEN starts under a policy that
+// allows only syscalls 0x01-0x29, 0x34-0x35, 0x40-0x45 and 0x51-0x52: any other one
+// (svcGetSystemInfo, 0x6F, for the RAM pools) ends the loader with every overlay.
+// sdmc:/kaihen/nx2-monitor.log has a line before each service is first used.
 
 #define TESLA_INIT_IMPL
 #include <ultra.hpp>
@@ -12,10 +17,22 @@
 #include <exception_wrap.hpp>
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <string>
 
 namespace {
+
+void logLine(const char* fmt, ...) {
+    FILE* f = std::fopen("sdmc:/kaihen/nx2-monitor.log", "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(f, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', f);
+    std::fclose(f);
+}
 
 // ---------------------------------------------------------------- CPU load per core
 
@@ -64,6 +81,7 @@ void coreThread(void* arg) {
 void startCoreSamplers() {
     u64 mask = 0;
     if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) mask = 0;
+    logLine("core mask 0x%016lx", mask);
     s32 prio = 0x2C;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     g_stopCores = false;
@@ -99,7 +117,6 @@ void stopCoreSamplers() {
 bool g_clkOk = true, g_clkInit = false;
 bool g_fanOk = true, g_fanInit = false;
 FanController g_fan{};
-bool g_memOk = true;
 
 struct Stats {
     bool docked = false;
@@ -113,8 +130,6 @@ struct Stats {
     bool battery = false;
     u32 batteryPct = 0;
     bool charging = false;
-    bool mem = false;
-    u64 appUsed = 0, appTotal = 0, sysUsed = 0, sysTotal = 0;
 };
 
 Stats g_stats;
@@ -123,7 +138,10 @@ void readClocks(Stats& s) {
     if (!g_clkOk) return;
     if (!g_clkInit) {
         g_clkInit = true;
-        g_clkOk = R_SUCCEEDED(clkrstInitialize());
+        logLine("clkrst: init");
+        const Result rc = clkrstInitialize();
+        logLine("clkrst: rc=0x%x", rc);
+        g_clkOk = R_SUCCEEDED(rc);
         if (!g_clkOk) return;
     }
     const struct { PcvModuleId id; u32* out; } mods[] = {
@@ -149,7 +167,10 @@ void readFan(Stats& s) {
     if (!g_fanOk) return;
     if (!g_fanInit) {
         g_fanInit = true;
-        g_fanOk = R_SUCCEEDED(fanInitialize());
+        logLine("fan: init");
+        const Result rc = fanInitialize();
+        logLine("fan: rc=0x%x", rc);
+        g_fanOk = R_SUCCEEDED(rc);
         if (g_fanOk && R_FAILED(fanOpenController(&g_fan, 0x3D000001))) {
             fanExit();
             g_fanOk = false;
@@ -163,21 +184,6 @@ void readFan(Stats& s) {
     }
 }
 
-void readMemory(Stats& s) {
-    if (!g_memOk) return;
-    const bool ok =
-        R_SUCCEEDED(svcGetSystemInfo(&s.appTotal, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE,
-                                     PhysicalMemorySystemInfo_Application)) &&
-        R_SUCCEEDED(svcGetSystemInfo(&s.appUsed, SystemInfoType_UsedPhysicalMemorySize, INVALID_HANDLE,
-                                     PhysicalMemorySystemInfo_Application)) &&
-        R_SUCCEEDED(svcGetSystemInfo(&s.sysTotal, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE,
-                                     PhysicalMemorySystemInfo_System)) &&
-        R_SUCCEEDED(svcGetSystemInfo(&s.sysUsed, SystemInfoType_UsedPhysicalMemorySize, INVALID_HANDLE,
-                                     PhysicalMemorySystemInfo_System));
-    s.mem = ok;
-    if (!ok) g_memOk = false;
-}
-
 void refresh() {
     Stats s;
     s.docked = ult::consoleIsDocked();
@@ -187,7 +193,6 @@ void refresh() {
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
     s.battery = ult::powerGetDetails(&s.batteryPct, &s.charging);
-    readMemory(s);
     g_stats = std::move(s);
 }
 
@@ -199,7 +204,7 @@ void closeServices() {
     }
     if (g_clkInit && g_clkOk) clkrstExit();
     g_fanInit = g_clkInit = false;
-    g_fanOk = g_clkOk = g_memOk = true;
+    g_fanOk = g_clkOk = true;
 }
 
 // ---------------------------------------------------------------- drawing
@@ -271,10 +276,8 @@ public:
             row("Platine", s.pcb ? fmt("%.1f °C", s.pcbC) : na, s.pcb ? tempColor(s.pcbC) : text);
             row("Lüfter", s.fan ? fmt("%.0f %%", s.fanLevel * 100.f) : na, text);
 
-            section("Akku & Speicher");
+            section("Akku");
             row("Akku", s.battery ? fmt("%u %%%s", s.batteryPct, s.charging ? " (lädt)" : "") : na, text);
-            row("RAM Spiel", s.mem ? fmt("%lu / %lu MB", s.appUsed >> 20, s.appTotal >> 20) : na, text);
-            row("RAM System", s.mem ? fmt("%lu / %lu MB", s.sysUsed >> 20, s.sysTotal >> 20) : na, text);
             (void)w;
             (void)h;
         });
@@ -297,8 +300,11 @@ private:
 class MonitorOverlay : public tsl::Overlay {
 public:
     void initServices() override {
+        logLine("---- nx2-monitor " APP_VERSION " start");
         startCoreSamplers();
+        logLine("cores: %d sampler(s)", g_coreCount);
         refresh();
+        logLine("first refresh done");
     }
     void exitServices() override { closeServices(); }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MonitorGui>(); }
