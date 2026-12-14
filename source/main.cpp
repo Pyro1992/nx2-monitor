@@ -15,11 +15,15 @@
 #include <ultra.hpp>
 #include <tesla.hpp>
 #include <exception_wrap.hpp>
+#include <kaihen.h>
+
+#include "../fpsmod/source/nx2fps_block.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -131,9 +135,146 @@ struct Stats {
     bool battery = false;
     u32 batteryPct = 0;
     bool charging = false;
+    // the frame rate, from the in-game module (fpsmod)
+    enum class Fps { NoGame, NoProcess, NoModule, Waiting, Ok } fps = Fps::NoGame;
+    float fpsValue = 0.f;
+    float frameMs = 0.f, frameMaxMs = 0.f;
+    u32 fpsStatus = 0;
 };
 
 Stats g_stats;
+
+// ---------------------------------------------------------------- frame rate
+//
+// The in-game module keeps an Nx2FpsBlock at the start of its read-write data. RO's
+// ro:dmnt gives the game's process handle (while RO holds it: kaiHEN's attach, or this
+// module in its place) and reads the game's code and data. The handle keeps the
+// game's memory allocated after it exits, so it is closed as soon as the game changes
+// and when the overlay closes.
+
+struct FpsReader {
+    Service ro{};
+    bool roOpen = false;
+    u64 pid = 0;
+    Handle proc = INVALID_HANDLE;
+    u64 block = 0;
+    u64 retryAt = 0;          // tick of the next attempt after a failure
+    Stats::Fps lastFail = Stats::Fps::NoGame;
+    u64 lastFrames = 0;
+    u64 lastFramesTick = 0;
+};
+
+FpsReader g_fps;
+
+void fpsDropProcess() {
+    if (g_fps.proc != INVALID_HANDLE) svcCloseHandle(g_fps.proc);
+    g_fps.proc = INVALID_HANDLE;
+    g_fps.block = 0;
+    g_fps.pid = 0;
+    g_fps.lastFrames = 0;
+    g_fps.lastFramesTick = 0;
+}
+
+void fpsClose() {
+    fpsDropProcess();
+    if (g_fps.roOpen) serviceClose(&g_fps.ro);
+    g_fps.roOpen = false;
+}
+
+u64 findBlock(Handle proc) {
+    u64 addr = 0;
+    int regions = 0, mutableRegions = 0;
+    for (int guard = 0; guard < 4096; guard++) {
+        MemoryInfo mi{};
+        if (R_FAILED(kaihenQueryApplicationMemory(&g_fps.ro, proc, addr, &mi))) break;
+        regions++;
+        if (mi.type == MemType_CodeMutable && (mi.perm & Perm_R) && mi.size >= sizeof(Nx2FpsBlock)) {
+            mutableRegions++;
+            char magic[8];
+            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic))) &&
+                std::memcmp(magic, NX2FPS_MAGIC, sizeof(magic)) == 0) {
+                logLine("fps: block at 0x%lx (%d regions looked at)", mi.addr, regions);
+                return mi.addr;
+            }
+        }
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr || next == 0) break;
+        addr = next;
+    }
+    logLine("fps: no block (%d regions, %d code data)", regions, mutableRegions);
+    return 0;
+}
+
+void readFps(Stats& s) {
+    const u64 now = armGetSystemTick();
+    const u64 freq = armGetSystemTickFreq();
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) {
+        if (g_fps.pid) fpsDropProcess();
+        s.fps = Stats::Fps::NoGame;
+        return;
+    }
+    if (pid != g_fps.pid) {
+        fpsDropProcess();
+        g_fps.pid = pid;
+        g_fps.retryAt = 0;
+    }
+    if (g_fps.block == 0) {
+        if (now < g_fps.retryAt) {
+            s.fps = g_fps.lastFail;
+            return;
+        }
+        g_fps.retryAt = now + 3 * freq;
+        if (!g_fps.roOpen) {
+            const Result rc = kaihenOpenProcessMemoryService(&g_fps.ro);
+            logLine("fps: ro:dmnt rc=0x%x", rc);
+            if (R_FAILED(rc)) {
+                s.fps = g_fps.lastFail = Stats::Fps::NoProcess;
+                return;
+            }
+            g_fps.roOpen = true;
+        }
+        if (g_fps.proc == INVALID_HANDLE) {
+            const Result rc = kaihenGetApplicationProcess(&g_fps.ro, pid, &g_fps.proc);
+            if (R_FAILED(rc)) {
+                logLine("fps: process %lu: rc=0x%x", pid, rc);
+                g_fps.proc = INVALID_HANDLE;
+                s.fps = g_fps.lastFail = Stats::Fps::NoProcess;
+                return;
+            }
+        }
+        g_fps.block = findBlock(g_fps.proc);
+        if (g_fps.block == 0) {
+            s.fps = g_fps.lastFail = Stats::Fps::NoModule;
+            return;
+        }
+    }
+    Nx2FpsBlock b{};
+    if (R_FAILED(kaihenReadApplicationMemory(&g_fps.ro, g_fps.proc, g_fps.block, &b, sizeof(b))) ||
+        std::memcmp(b.magic, NX2FPS_MAGIC, sizeof(b.magic)) != 0) {
+        fpsDropProcess();
+        s.fps = Stats::Fps::NoModule;
+        return;
+    }
+    s.fpsStatus = b.status;
+    if (!(b.status & NX2FPS_PRESENTING)) {
+        s.fps = Stats::Fps::Waiting;
+        return;
+    }
+    s.fps = Stats::Fps::Ok;
+    // no present for a second: the game shows nothing new (paused, loading, HOME)
+    if (b.frames != g_fps.lastFrames) {
+        g_fps.lastFrames = b.frames;
+        g_fps.lastFramesTick = now;
+    }
+    if (g_fps.lastFramesTick && now - g_fps.lastFramesTick > freq) {
+        s.fpsValue = 0.f;
+        return;
+    }
+    s.fpsValue = b.fps_x100 / 100.f;
+    s.frameMs = b.frametime_us / 1000.f;
+    s.frameMaxMs = b.frametime_max_us / 1000.f;
+}
 
 void readClocks(Stats& s) {
     if (!g_clkOk) return;
@@ -194,11 +335,13 @@ void refresh() {
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
     s.battery = ult::powerGetDetails(&s.batteryPct, &s.charging);
+    readFps(s);
     g_stats = std::move(s);
 }
 
 void closeServices() {
     stopCoreSamplers();
+    fpsClose();
     if (g_fanInit && g_fanOk) {
         fanControllerClose(&g_fan);
         fanExit();
@@ -228,6 +371,25 @@ tsl::Color tempColor(float c) {
     return tsl::defaultTextColor;
 }
 
+/// The frame rate as text: the value, or why there is none
+std::string fpsText(const Stats& s) {
+    switch (s.fps) {
+        case Stats::Fps::NoGame: return "kein Spiel";
+        case Stats::Fps::NoProcess: return "kein Zugriff (attach?)";
+        case Stats::Fps::NoModule: return "Modul fehlt";
+        case Stats::Fps::Waiting: return fmt("wartet (Status %02x)", s.fpsStatus);
+        case Stats::Fps::Ok: break;
+    }
+    return fmt("%.1f", s.fpsValue);
+}
+
+tsl::Color fpsColor(const Stats& s) {
+    if (s.fps != Stats::Fps::Ok) return tsl::unfocusedColor;
+    if (s.fpsValue >= 55.f) return tsl::Color(0x4, 0xE, 0x6, 0xF);
+    if (s.fpsValue >= 28.f) return tsl::Color(0xF, 0xC, 0x3, 0xF);
+    return tsl::Color(0xF, 0x4, 0x4, 0xF);
+}
+
 class MonitorGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
@@ -238,22 +400,27 @@ public:
             const tsl::Color text = tsl::defaultTextColor;
             const tsl::Color dim = tsl::unfocusedColor;
             const s32 lx = x + 20, vx = x + 190;
-            s32 cy = y + 40;
+            s32 cy = y + 30;
             auto section = [&](const char* name) {
-                cy += 14;
+                cy += 10;
                 r->drawString(name, false, lx, cy, 20, head);
-                cy += 34;
+                cy += 32;
             };
             auto row = [&](const char* label, const std::string& value, tsl::Color c) {
                 r->drawString(label, false, lx, cy, 18, dim);
                 r->drawString(value, false, vx, cy, 18, c);
-                cy += 30;
+                cy += 28;
             };
             const std::string na = "-";
 
             section("System");
             row("Modus", s.docked ? "TV" : "Handheld", text);
             row("Titel", s.titleId.empty() || s.titleId == ult::NULL_STR ? "kein Spiel" : s.titleId, text);
+
+            section("Bildrate");
+            row("FPS", fpsText(s), fpsColor(s));
+            if (s.fps == Stats::Fps::Ok && s.fpsValue > 0.f)
+                row("Frametime", fmt("%.1f ms (max %.1f)", s.frameMs, s.frameMaxMs), text);
 
             section("Takt");
             row("CPU", s.clocks && s.cpuMHz ? fmt("%u MHz", s.cpuMHz) : na, text);
@@ -293,7 +460,7 @@ public:
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
             refresh();
-            m_next = now + armGetSystemTickFreq();
+            m_next = now + armGetSystemTickFreq() / 2;
         }
     }
 
@@ -336,6 +503,9 @@ public:
             const Stats& s = g_stats;
             const tsl::Color text = tsl::defaultTextColor;
             const tsl::Color dim = tsl::unfocusedColor;
+            std::string l0 = s.fps == Stats::Fps::Ok
+                ? (s.fpsValue > 0.f ? fmt("FPS %.0f  %.1f ms", s.fpsValue, s.frameMs) : std::string("FPS 0"))
+                : "FPS " + fpsText(s);
             std::string l1 = s.clocks ? fmt("CPU %u  GPU %u  RAM %u", s.cpuMHz, s.gpuMHz, s.emcMHz) : "Takt -";
             std::string l2 = s.soc ? fmt("SoC %.0f°C", s.socC) : "SoC -";
             if (s.pcb) l2 += fmt("  PCB %.0f°C", s.pcbC);
@@ -345,10 +515,12 @@ public:
 
             const s32 x = 8, y = 8, pad = 8, lh = 22, fs = 16;
             s32 wmax = 0;
-            for (const std::string* l : {&l1, &l2, &l3})
+            for (const std::string* l : {&l0, &l1, &l2, &l3})
                 wmax = std::max(wmax, r->getTextDimensions(*l, false, fs).first);
-            r->drawRect(x, y, wmax + 2 * pad, 3 * lh + pad, tsl::Color(0x0, 0x0, 0x0, 0xB));
+            r->drawRect(x, y, wmax + 2 * pad, 4 * lh + pad, tsl::Color(0x0, 0x0, 0x0, 0xB));
             s32 cy = y + pad + fs;
+            r->drawString(l0, false, x + pad, cy, fs, fpsColor(s));
+            cy += lh;
             r->drawString(l1, false, x + pad, cy, fs, text);
             cy += lh;
             r->drawString(l2, false, x + pad, cy, fs, s.soc ? tempColor(s.socC) : dim);
@@ -364,7 +536,7 @@ public:
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
             refresh();
-            m_next = now + armGetSystemTickFreq();
+            m_next = now + armGetSystemTickFreq() / 2;
         }
     }
 
