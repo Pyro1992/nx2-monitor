@@ -330,6 +330,9 @@ public:
 
     tsl::elm::Element* createUI() override {
         return new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
+            // No frame draws a background here, so the full view's last frame would stay:
+            // everything but the panel is transparent
+            r->clearScreen();
             const Stats& s = g_stats;
             const tsl::Color text = tsl::defaultTextColor;
             const tsl::Color dim = tsl::unfocusedColor;
