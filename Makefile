@@ -42,7 +42,7 @@ include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 #---------------------------------------------------------------------------------
 APP_TITLE	:= NX2 Monitor
 APP_AUTHOR	:= Pyro1992
-APP_VERSION	:= 0.1.2
+APP_VERSION	:= 0.2.0
 TARGET		:= nx2-monitor
 BUILD		:= build
 SOURCES		:= source common
@@ -76,6 +76,9 @@ CFLAGS += -DUI_OVERRIDE_PATH="\"$(UI_OVERRIDE_PATH)\""
 
 # Enable Widget
 CFLAGS += -DUSING_WIDGET_DIRECTIVE=1
+
+# Status Monitor mode: a mode in tsl::lastMode stays shown on HOME, power and the combo
+CFLAGS += -DIS_STATUS_MONITOR_DIRECTIVE=1
 
 # Downloads nothing: no curl/mbedtls (Switch 2)
 ifeq ($(SWITCH2),1)

@@ -16,6 +16,7 @@
 #include <tesla.hpp>
 #include <exception_wrap.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -278,6 +279,9 @@ public:
 
             section("Akku");
             row("Akku", s.battery ? fmt("%u %%%s", s.batteryPct, s.charging ? " (lädt)" : "") : na, text);
+
+            cy += 20;
+            r->drawString("Y: Mini-Modus (bleibt im Spiel sichtbar)", false, lx, cy, 16, dim);
             (void)w;
             (void)h;
         });
@@ -293,9 +297,94 @@ public:
         }
     }
 
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override;
+
 private:
     u64 m_next = 0;
 };
+
+// ---------------------------------------------------------------- Mini mode
+//
+// A small panel in the top left corner that stays on screen while the game is played:
+// libtesla's Status Monitor mode (IS_STATUS_MONITOR_DIRECTIVE, lastMode "mini") keeps it
+// shown on HOME, power and the open combo, and the input goes to the game. The open
+// combo, which handleInput then gets, goes back to the full view.
+
+void setMiniMode(bool on) {
+    FullMode = !on;
+    deactivateOriginalFooter = on;
+    lastMode = on ? "mini" : "";
+    tsl::hlp::requestForeground(!on);
+}
+
+bool isLaunchCombo(u64 keysDown, u64 keysHeld) {
+    const u64 combo = tsl::cfg::launchCombo;
+    if (combo == 0) return false;
+    // (a C hold passes the whole combo in keysDown, with nothing held)
+    return (keysDown & combo) == combo || ((keysHeld & combo) == combo && (keysDown & combo) != 0);
+}
+
+class MiniGui : public tsl::Gui {
+public:
+    MiniGui() { setMiniMode(true); }
+
+    tsl::elm::Element* createUI() override {
+        return new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
+            const Stats& s = g_stats;
+            const tsl::Color text = tsl::defaultTextColor;
+            const tsl::Color dim = tsl::unfocusedColor;
+            std::string l1 = s.clocks ? fmt("CPU %u  GPU %u  RAM %u", s.cpuMHz, s.gpuMHz, s.emcMHz) : "Takt -";
+            std::string l2 = s.soc ? fmt("SoC %.0f°C", s.socC) : "SoC -";
+            if (s.pcb) l2 += fmt("  PCB %.0f°C", s.pcbC);
+            if (s.fan) l2 += fmt("  Lüfter %.0f%%", s.fanLevel * 100.f);
+            std::string l3 = s.battery ? fmt("Akku %u%%%s", s.batteryPct, s.charging ? "+" : "") : "Akku -";
+            l3 += s.docked ? "  TV" : "  Handheld";
+
+            const s32 x = 8, y = 8, pad = 8, lh = 22, fs = 16;
+            s32 wmax = 0;
+            for (const std::string* l : {&l1, &l2, &l3})
+                wmax = std::max(wmax, r->getTextDimensions(*l, false, fs).first);
+            r->drawRect(x, y, wmax + 2 * pad, 3 * lh + pad, tsl::Color(0x0, 0x0, 0x0, 0xB));
+            s32 cy = y + pad + fs;
+            r->drawString(l1, false, x + pad, cy, fs, text);
+            cy += lh;
+            r->drawString(l2, false, x + pad, cy, fs, s.soc ? tempColor(s.socC) : dim);
+            cy += lh;
+            r->drawString(l3, false, x + pad, cy, fs, text);
+        });
+    }
+
+    void update() override {
+        // A showing claims the input again (Tesla's show): give it back to the game
+        if (ult::currentForeground.load(std::memory_order_acquire))
+            tsl::hlp::requestForeground(false);
+        const u64 now = armGetSystemTick();
+        if (m_next == 0 || now >= m_next) {
+            refresh();
+            m_next = now + armGetSystemTickFreq();
+        }
+    }
+
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (isLaunchCombo(keysDown, keysHeld)) {
+            setMiniMode(false);
+            tsl::goBack();
+            return true;
+        }
+        return true;   // nothing reaches Tesla's own handling (B would close the overlay)
+    }
+
+private:
+    u64 m_next = 0;
+};
+
+bool MonitorGui::handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) {
+    if (keysDown & KEY_Y) {
+        tsl::changeTo<MiniGui>();
+        return true;
+    }
+    return false;
+}
 
 class MonitorOverlay : public tsl::Overlay {
 public:
