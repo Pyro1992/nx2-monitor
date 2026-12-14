@@ -259,10 +259,10 @@ public:
             row("GPU", s.clocks && s.gpuMHz ? fmt("%u MHz", s.gpuMHz) : na, text);
             row("RAM", s.clocks && s.emcMHz ? fmt("%u MHz", s.emcMHz) : na, text);
 
-            section("CPU-Last");
-            if (g_coreCount == 0) {
-                row("Kerne", na, text);
-            } else {
+            // The kernel reports a core's idle time only to a thread on that core, and ovll
+            // may run on no core but the system's: then there is nothing to show.
+            if (g_coreCount > 0) {
+                section("CPU-Last");
                 for (int i = 0; i < g_coreCount; ++i) {
                     const int p = g_cores[i].loadPermille.load(std::memory_order_relaxed);
                     char label[16];
