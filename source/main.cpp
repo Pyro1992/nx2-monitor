@@ -275,6 +275,9 @@ struct Stats {
     float batC = 0.f, batV = 0.f, batHealth = 0.f;
     PsmChargerType charger = PsmChargerType_Unconnected;
     float chgV = 0.f, chgA = 0.f;
+    // battery current and power from the fuel gauge (Switch 1's MAX17050 over i2c; a test on Switch 2)
+    bool power = false;
+    float batA = 0.f, powerW = 0.f;   // + charging, - discharging
     // network
     bool net = false;
     int wifiBars = -1;             // 0-3, -1: no Wi-Fi
@@ -409,6 +412,28 @@ void readBattery(Stats& s) {
     s.chgA = f.charger_input_current_limit / 1000.f;
 }
 
+// MAX17050 registers: AvgCurrent 0x0B (1.5625 uV / 5 mOhm sense = 0.3125 mA a step, signed),
+// AvgVCELL 0x19 (0.078125 mV a step). Values outside what a Switch battery can do are dropped,
+// as on a console whose gauge is another chip.
+void readPower(Stats& s) {
+    s.power = false;
+    static bool failed = false;
+    if (failed) return;
+    u16 rawA = 0, rawV = 0;
+    if (R_FAILED(ult::I2cReadRegHandler(0x0B, I2cDevice_Max17050, &rawA)) ||
+        R_FAILED(ult::I2cReadRegHandler(0x19, I2cDevice_Max17050, &rawV))) {
+        failed = true;
+        logLine("power: i2c MAX17050 not readable");
+        return;
+    }
+    const float a = static_cast<s16>(rawA) * 0.3125f / 1000.f;
+    const float v = rawV * 0.078125f / 1000.f;
+    if (v < 2.5f || v > 5.0f || a < -10.f || a > 10.f) return;
+    s.power = true;
+    s.batA = a;
+    s.powerW = a * v;
+}
+
 void readNetwork(Stats& s) {
     if (!g_nifm.open("nifm", [] { return nifmInitialize(NifmServiceType_User); })) return;
     NifmInternetConnectionType type{};
@@ -440,6 +465,7 @@ void refresh(bool mini) {
     s.soc = R_SUCCEEDED(ult::ReadSocTemperature(&s.socC, false));
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
+    readPower(s);
     // the rest changes slowly: every 2 s
     const u64 t = nowS();
     if (lastSlow == 0 || t - lastSlow >= 2) {
@@ -611,6 +637,8 @@ void drawPageMonitor(Painter& p) {
     p.section("Akku", cGreen, s.charging ? "lädt" : std::string());
     p.row("Ladung", s.battery ? fmt("%u %%", s.batteryPct) : na, s.battery ? batteryColor(s.batteryPct) : cDim,
           s.battery ? s.batteryPct / 100.f : -1.f, batteryColor(s.batteryPct));
+    p.row("Leistung", s.power ? fmt("%+.2f W  (%+.2f A)", s.powerW, s.batA) : na,
+          !s.power ? cDim : s.powerW >= 0.f ? cGreen : cOrange);
 }
 
 const char* chargerName(PsmChargerType t) {
@@ -844,6 +872,14 @@ public:
                 struct tm tmNow;
                 if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0)
                     l.push_back({buf, cWhite});
+            }
+            {   // play time of the running game
+                const Game& g = g_game;
+                if (g.running && g.launchPosix && s.posix > g.launchPosix) {
+                    const u64 sec = s.posix - g.launchPosix;
+                    sep();
+                    l.insert(l.end(), {{"Spielzeit ", cDim}, {fmt("%lu:%02lu", sec / 3600, (sec / 60) % 60), cWhite}});
+                }
             }
             if (s.clocks) {
                 sep(); l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
