@@ -4,7 +4,8 @@
 //   1 "Monitor": the running game (name, version, title ID, build ID), clocks, temperatures,
 //     fan and battery, with bars and the peaks since the game started.
 //   2 "Details": play time, battery details and charger, network (Wi-Fi, IP, FTP), system.
-// Mini mode (Y): a small panel that stays on screen in the game; X moves it up or down.
+// Mini mode (Y): a small panel that stays on screen in the game. X picks where: top, bottom,
+// or a bar of one line across the top edge (the overlay restarts itself with a 1280x30 frame).
 //
 // Every value is read best-effort: a service the overlay cannot reach shows "-" and is not
 // asked again. Services stay open while the overlay runs; what belongs to a game (name,
@@ -65,10 +66,18 @@ u64 nowS() { return armGetSystemTick() / armGetSystemTickFreq(); }
 constexpr const char* kConfigDir = "sdmc:/config/nx2-monitor";
 constexpr const char* kConfigPath = "sdmc:/config/nx2-monitor/config.ini";
 
+enum MiniPos { kMiniTop = 0, kMiniBottom = 1, kMiniBar = 2 };
+const char* const kMiniPosName[] = {"oben", "unten", "Leiste oben"};
+
 struct Settings {
-    bool miniBottom = false;   // mini panel at the bottom instead of the top
+    int miniPos = kMiniTop;    // where the mini panel goes (MiniPos)
     int page = 0;              // full view page
 } g_cfg;
+
+// Bar mode: started with this argument, the overlay's frame is one line across the screen
+constexpr const char* kBarArg = "--nx2bar";
+constexpr u16 kBarFbW = 1280, kBarFbH = 30;
+bool g_barMode = false;
 
 void loadSettings() {
     FILE* f = std::fopen(kConfigPath, "r");
@@ -76,7 +85,8 @@ void loadSettings() {
     char line[96];
     while (std::fgets(line, sizeof(line), f)) {
         int v = 0;
-        if (std::sscanf(line, "mini_bottom=%d", &v) == 1) g_cfg.miniBottom = v != 0;
+        if (std::sscanf(line, "mini_pos=%d", &v) == 1) g_cfg.miniPos = (v >= 0 && v <= 2) ? v : 0;
+        else if (std::sscanf(line, "mini_bottom=%d", &v) == 1) g_cfg.miniPos = v ? kMiniBottom : kMiniTop;   // (0.4.0)
         else if (std::sscanf(line, "page=%d", &v) == 1) g_cfg.page = (v == 1) ? 1 : 0;
     }
     std::fclose(f);
@@ -87,7 +97,7 @@ void saveSettings() {
     mkdir(kConfigDir, 0777);
     FILE* f = std::fopen(kConfigPath, "w");
     if (!f) return;
-    std::fprintf(f, "mini_bottom=%d\npage=%d\n", g_cfg.miniBottom ? 1 : 0, g_cfg.page);
+    std::fprintf(f, "mini_pos=%d\npage=%d\n", g_cfg.miniPos, g_cfg.page);
     std::fclose(f);
 }
 
@@ -677,8 +687,8 @@ public:
             const s32 cx = x + w / 2;
             for (int i = 0; i < 2; i++)
                 r->drawCircle(cx - 8 + i * 16, by - 26, 4, true, i == g_cfg.page ? cWhite : cFaint);
-            const std::string hint = g_cfg.page == 0 ? "Rechts: Details   Y: Mini   X: oben/unten"
-                                                     : "Links: Monitor   Y: Mini   X: oben/unten";
+            const std::string hint = std::string(g_cfg.page == 0 ? "Rechts: Details" : "Links: Monitor") +
+                                     "   Y: Mini   X: " + kMiniPosName[g_cfg.miniPos];
             const s32 tw = r->getTextDimensions(hint, false, 14).first;
             r->drawString(hint, false, cx - tw / 2, by, 14, cFaint);
         });
@@ -764,7 +774,7 @@ public:
             }
             const s32 ph = static_cast<s32>(lines.size()) * lh + pad;
             const s32 x = 8;
-            const s32 y = g_cfg.miniBottom ? static_cast<s32>(tsl::cfg::FramebufferHeight) - ph - 8 : 8;
+            const s32 y = g_cfg.miniPos == kMiniBottom ? static_cast<s32>(tsl::cfg::FramebufferHeight) - ph - 8 : 8;
             r->drawRoundedRect(x, y, wmax + 2 * pad, ph, 8, Color(0x0, 0x0, 0x0, 0xB));
             s32 cy = y + pad + fs - 1;
             for (const auto& l : lines) {
@@ -802,13 +812,106 @@ private:
     u64 m_next = 0;
 };
 
+// ---------------------------------------------------------------- Bar mode
+//
+// One line across the top edge of the screen (like Status Monitor's micro mode). Tesla's
+// frame size is fixed when the overlay starts, so the overlay restarts itself for it: with
+// kBarArg the frame is kBarFbW x kBarFbH and the bar is its first page; the open combo
+// restarts it without, to the full view. --skipCombo shows it at once after the restart.
+
+std::string selfPath() {
+    return ult::OVERLAY_PATH + "nx2-monitor.ovl";
+}
+
+void relaunch(bool bar) {
+    saveSettings();
+    tsl::setNextOverlay(selfPath(), bar ? std::string(kBarArg) + " --skipCombo" : "--skipCombo");
+    tsl::Overlay::get()->close();
+}
+
+class BarGui : public tsl::Gui {
+public:
+    BarGui() { setMiniMode(true); }
+
+    tsl::elm::Element* createUI() override {
+        return new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
+            r->clearScreen();
+            const Stats& s = g_stats;
+            std::vector<Seg> l;
+            auto sep = [&] { if (!l.empty()) l.push_back({"   |   ", cFaint}); };
+            if (s.clocks) {
+                l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
+                sep(); l.insert(l.end(), {{"GPU ", cDim}, {fmt("%u MHz", s.gpuMHz), cBlue}});
+                sep(); l.insert(l.end(), {{"RAM ", cDim}, {fmt("%u MHz", s.emcMHz), cCyan}});
+            }
+            if (s.soc || s.pcb) {
+                sep();
+                l.push_back({"TMP ", cDim});
+                if (s.soc) l.insert(l.end(), {{"SoC ", cFaint}, {fmt("%.0f°", s.socC), tempColor(s.socC)}});
+                if (s.pcb) l.insert(l.end(), {{s.soc ? "  PCB " : "PCB ", cFaint}, {fmt("%.0f°", s.pcbC), tempColor(s.pcbC)}});
+            }
+            if (s.fan) { sep(); l.insert(l.end(), {{"Lüfter ", cDim}, {fmt("%.0f%%", s.fanPct), fanColor(s.fanPct)}}); }
+            if (s.battery) {
+                sep();
+                l.insert(l.end(), {{"Akku ", cDim},
+                                   {fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct)}});
+                if (s.batInfo) l.push_back({fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)});
+            }
+            sep(); l.push_back({s.docked ? "TV" : "Handheld", cDim});
+            {
+                char buf[16] = {};
+                struct tm tmNow;
+                if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0) {
+                    sep(); l.push_back({buf, cWhite});
+                }
+            }
+
+            const s32 fs = 16, W = static_cast<s32>(tsl::cfg::FramebufferWidth),
+                      H = static_cast<s32>(tsl::cfg::FramebufferHeight);
+            s32 tw = 0;
+            for (const Seg& sg : l) tw += r->getTextDimensions(sg.text, false, fs).first;
+            r->drawRect(0, 0, W, H, Color(0x0, 0x0, 0x0, 0xB));
+            s32 cx = std::max<s32>(8, (W - tw) / 2);
+            const s32 cy = (H + fs) / 2 - 2;
+            for (const Seg& sg : l) {
+                r->drawString(sg.text, false, cx, cy, fs, sg.color);
+                cx += r->getTextDimensions(sg.text, false, fs).first;
+            }
+        });
+    }
+
+    void update() override {
+        if (ult::currentForeground.load(std::memory_order_acquire))
+            tsl::hlp::requestForeground(false);
+        const u64 now = armGetSystemTick();
+        if (m_next == 0 || now >= m_next) {
+            refresh(true);
+            m_next = now + armGetSystemTickFreq();
+        }
+    }
+
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (isLaunchCombo(keysDown, keysHeld) && !m_leaving) {
+            m_leaving = true;
+            setMiniMode(false);
+            relaunch(false);
+        }
+        return true;
+    }
+
+private:
+    u64 m_next = 0;
+    bool m_leaving = false;
+};
+
 bool MonitorGui::handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) {
     if (keysDown & KEY_Y) {
-        tsl::changeTo<MiniGui>();
+        if (g_cfg.miniPos == kMiniBar) relaunch(true);
+        else tsl::changeTo<MiniGui>();
         return true;
     }
     if (keysDown & KEY_X) {
-        g_cfg.miniBottom = !g_cfg.miniBottom;
+        g_cfg.miniPos = (g_cfg.miniPos + 1) % 3;
         saveSettings();
         return true;
     }
@@ -834,11 +937,21 @@ public:
         logLine("first refresh done");
     }
     void exitServices() override { closeServices(); }
-    std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MonitorGui>(); }
+    std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        if (g_barMode) return initially<BarGui>();
+        return initially<MonitorGui>();
+    }
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; i++)
+        if (std::strcmp(argv[i], kBarArg) == 0) g_barMode = true;
+    if (g_barMode) {
+        // the frame size is read when the renderer starts
+        ult::DefaultFramebufferWidth = kBarFbW;
+        ult::DefaultFramebufferHeight = kBarFbH;
+    }
     return tsl::loop<MonitorOverlay>(argc, argv);
 }
