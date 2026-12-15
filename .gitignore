@@ -6,3 +6,4 @@ out/
 *.nacp
 *.map
 fpsmod/build/
+fpsmod/build-s*/
