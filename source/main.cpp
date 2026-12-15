@@ -846,7 +846,7 @@ public:
                     l.push_back({buf, cWhite});
             }
             if (s.clocks) {
-                l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
+                sep(); l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
                 sep(); l.insert(l.end(), {{"GPU ", cDim}, {fmt("%u MHz", s.gpuMHz), cBlue}});
                 sep(); l.insert(l.end(), {{"RAM ", cDim}, {fmt("%u MHz", s.emcMHz), cCyan}});
             }
