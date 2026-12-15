@@ -33,6 +33,15 @@
 
 #define HIDDEN __attribute__((visibility("hidden")))
 
+// Test stages, to find what hangs OoT (each does what the one before does, plus):
+//   1: attach, find the modules and the NVN definitions; nothing is changed
+//   2: point the bootstrap loader imports at a wrapper that only passes through
+//   3: hand out the GetProcAddress wrapper (passes through as well)
+//   4: hand out the present wrappers and count frames (the full module)
+#ifndef NX2FPS_STAGE
+#define NX2FPS_STAGE 4
+#endif
+
 /// rtld keeps its record of this module here; MOD0 points at it.
 HIDDEN __attribute__((aligned(16))) u8 kaihenModuleObject[0x400];
 
@@ -41,6 +50,7 @@ HIDDEN __attribute__((section(".data.nx2fps_block"), aligned(16), used))
 volatile Nx2FpsBlock g_block = {
     .magic = NX2FPS_MAGIC,
     .version = NX2FPS_VERSION,
+    .stage = NX2FPS_STAGE,
 };
 
 // ---------------------------------------------------------------- attach (kaiHEN)
@@ -155,9 +165,11 @@ static const char* stripPrefix(const char* name) {
 static void* gpaWrapped(int api, void* fn, const char* name);
 
 static void* gpaNvn(void* device, const char* name) {
+    g_block.gpa_calls++;
     return gpaWrapped(ApiNvn, s_realGpa[ApiNvn] ? s_realGpa[ApiNvn](device, name) : NULL, name);
 }
 static void* gpaNvn2(void* device, const char* name) {
+    g_block.gpa_calls++;
     return gpaWrapped(ApiNvn2, s_realGpa[ApiNvn2] ? s_realGpa[ApiNvn2](device, name) : NULL, name);
 }
 static const GpaFn s_gpaWrap[ApiCount] = {gpaNvn, gpaNvn2};
@@ -166,6 +178,7 @@ static const GpaFn s_gpaWrap[ApiCount] = {gpaNvn, gpaNvn2};
 static void* gpaWrapped(int api, void* fn, const char* name) {
     const char* base = stripPrefix(name);
     if (!fn || !base) return fn;
+    if (NX2FPS_STAGE < 3) return fn;
     if (strcmp(base, "DeviceGetProcAddress") == 0) {
         g_block.status |= NX2FPS_GPA_SEEN;
         if (!s_realGpa[api] || s_realGpa[api] == (GpaFn)fn) {
@@ -176,6 +189,7 @@ static void* gpaWrapped(int api, void* fn, const char* name) {
     }
     if (strcmp(base, "QueuePresentTexture") == 0) {
         g_block.status |= NX2FPS_PRESENT_SEEN;
+        if (NX2FPS_STAGE < 4) return fn;
         if (!s_realPresent[api] || s_realPresent[api] == (Fn8)fn) {
             s_realPresent[api] = (Fn8)fn;
             return (void*)s_presentWrap[api];
@@ -186,9 +200,11 @@ static void* gpaWrapped(int api, void* fn, const char* name) {
 }
 
 static void* bootstrapNvn(const char* name) {
+    g_block.bootstrap_calls++;
     return gpaWrapped(ApiNvn, s_realBootstrap[ApiNvn](name), name);
 }
 static void* bootstrapNvn2(const char* name) {
+    g_block.bootstrap_calls++;
     return gpaWrapped(ApiNvn2, s_realBootstrap[ApiNvn2](name), name);
 }
 
@@ -417,11 +433,11 @@ static void hook(void) {
         if (real) {
             g_block.status |= kFound[api];
             s_realBootstrap[api] = (BootstrapFn)real;
-            patched += patchImports(kBootstrap[api], (u64)kBootWrap[api], self);
+            if (NX2FPS_STAGE >= 2) patched += patchImports(kBootstrap[api], (u64)kBootWrap[api], self);
         }
         // a module that imports the present function itself
         const u64 present = findDefinition(kPresent[api], self);
-        if (present) {
+        if (present && NX2FPS_STAGE >= 4) {
             s_realPresentImport[api] = (Fn8)present;
             const u32 n = patchImports(kPresent[api], (u64)s_presentImportWrap[api], self);
             if (n) g_block.status |= NX2FPS_DIRECT_PRESENT;

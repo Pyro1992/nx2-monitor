@@ -5,11 +5,12 @@ LIBOUNCE ?= $(DEVKITPRO)/libounce
 KAIHEN_INC ?= $(DEVKITPRO)/portlibs/switch2/include
 include $(LIBOUNCE)/switch2_cpu.mk
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
-OUT := build
+STAGE ?= 4
+OUT ?= build
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC -mbranch-protection=standard
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
     -ffunction-sections -fno-stack-protector -MMD -MP \
-    -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include -I$(KAIHEN_INC)
+    -DNX2FPS_STAGE=$(STAGE) -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include -I$(KAIHEN_INC)
 
 all: $(OUT)/subsdk
 

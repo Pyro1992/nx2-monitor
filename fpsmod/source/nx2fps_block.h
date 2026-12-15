@@ -28,5 +28,8 @@ typedef struct Nx2FpsBlock {
     uint32_t api;             // 1: nvn, 2: nvn2 (the last one presented)
     uint32_t patched_slots;   // import slots redirected
     uint32_t modules;         // modules seen
-    uint32_t reserved[4];
+    uint32_t stage;           // test stage the module was built as (1-4)
+    uint32_t bootstrap_calls; // calls through the bootstrap wrapper
+    uint32_t gpa_calls;       // calls through the GetProcAddress wrapper
+    uint32_t reserved[1];
 } Nx2FpsBlock;

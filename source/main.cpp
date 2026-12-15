@@ -140,6 +140,7 @@ struct Stats {
     float fpsValue = 0.f;
     float frameMs = 0.f, frameMaxMs = 0.f;
     u32 fpsStatus = 0;
+    u32 fpsStage = 0, fpsModules = 0, fpsPatched = 0, fpsBoot = 0, fpsGpa = 0;
 };
 
 Stats g_stats;
@@ -299,6 +300,20 @@ void readFps(Stats& s) {
         return;
     }
     s.fpsStatus = b.status;
+    s.fpsStage = b.stage;
+    s.fpsModules = b.modules;
+    s.fpsPatched = b.patched_slots;
+    s.fpsBoot = b.bootstrap_calls;
+    s.fpsGpa = b.gpa_calls;
+    {
+        static u32 last[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+        const u32 now6[6] = {b.status, b.stage, b.modules, b.patched_slots, b.bootstrap_calls, b.gpa_calls};
+        if (std::memcmp(last, now6, sizeof(last)) != 0) {
+            std::memcpy(last, now6, sizeof(last));
+            logLine("fps: block status 0x%02x stage %u modules %u patched %u bootstrap %u gpa %u frames %lu",
+                b.status, b.stage, b.modules, b.patched_slots, b.bootstrap_calls, b.gpa_calls, b.frames);
+        }
+    }
     if (!(b.status & NX2FPS_PRESENTING)) {
         s.fps = Stats::Fps::Waiting;
         return;
@@ -419,7 +434,8 @@ std::string fpsText(const Stats& s) {
         case Stats::Fps::NoGame: return "kein Spiel";
         case Stats::Fps::NoProcess: return "kein Zugriff (attach?)";
         case Stats::Fps::NoModule: return g_scanInfo[0] ? fmt("Modul fehlt (%s)", g_scanInfo) : "Modul fehlt";
-        case Stats::Fps::Waiting: return fmt("wartet (Status %02x)", s.fpsStatus);
+        case Stats::Fps::Waiting: return fmt("wartet S%u st%02x M%u P%u B%u G%u", s.fpsStage, s.fpsStatus, s.fpsModules,
+                                                 s.fpsPatched, s.fpsBoot, s.fpsGpa);
         case Stats::Fps::Ok: break;
     }
     return fmt("%.1f", s.fpsValue);
