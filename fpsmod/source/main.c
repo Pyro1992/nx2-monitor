@@ -373,8 +373,16 @@ static void findModules(void) {
     g_block.modules = (u32)s_nmods;
 }
 
-/// The address a module (not @p self) defines @p name at, or 0
-static u64 findDefinition(const char* name, u64 self) {
+static int moduleOf(u64 addr) {
+    for (int i = 0; i < s_nmods; i++)
+        if (s_mods[i].base <= addr && addr < s_mods[i].end) return i;
+    return -1;
+}
+
+/// The address a module (not @p self) defines @p name at, or 0; counts the definitions
+static u64 findDefinition(const char* name, u64 self, u32* count, int* module) {
+    u64 first = 0;
+    if (count) *count = 0;
     for (int i = 0; i < s_nmods; i++) {
         const Module* m = &s_mods[i];
         if (m->base <= self && self < m->end) continue;
@@ -382,14 +390,40 @@ static u64 findDefinition(const char* name, u64 self) {
             const Sym* sym = &m->sym[s];
             if (sym->st_shndx == 0 || sym->st_value == 0) continue;
             const char* n = symName(m, s);
-            if (n && strcmp(n, name) == 0) return m->base + sym->st_value;
+            if (n && strcmp(n, name) == 0) {
+                if (count) (*count)++;
+                if (!first) {
+                    first = m->base + sym->st_value;
+                    if (module) *module = i;
+                }
+                break;
+            }
         }
     }
-    return 0;
+    return first;
 }
 
-/// Points every import slot of @p name (in modules other than this one) at @p to.
-static u32 patchImports(const char* name, u64 to, u64 self) {
+static void noteSlot(int mod, u32 type, u64 slot, s64 addend, u64 value, u8 flags) {
+    g_block.slot_count++;
+    const u32 i = g_block.slot_used;
+    if (i >= sizeof(g_block.slots) / sizeof(g_block.slots[0])) return;
+    volatile Nx2FpsSlot* e = &g_block.slots[i];
+    const int vm = moduleOf(value);
+    e->module = (u8)mod;
+    e->type = type == R_AARCH64_ABS64 ? 1 : type == R_AARCH64_GLOB_DAT ? 2 : 3;
+    e->flags = flags;
+    e->value_module = vm < 0 ? 0xff : (u8)vm;
+    e->offset = (u32)(slot - s_mods[mod].base);
+    e->addend = addend;
+    e->value_offset = vm < 0 ? value : value - s_mods[vm].base;
+    g_block.slot_used = i + 1;
+}
+
+/// Looks at every import slot of @p name in modules other than this one and notes it.
+/// With @p to, points the GLOB_DAT / JUMP_SLOT slots outside the defining module whose
+/// value is @p real at @p to. Returns the slots changed.
+static u32 patchImports(const char* name, u64 real, u64 to, u64 self, u8 kind) {
+    const int defMod = moduleOf(real);
     u32 count = 0;
     for (int i = 0; i < s_nmods; i++) {
         const Module* m = &s_mods[i];
@@ -408,9 +442,21 @@ static u32 patchImports(const char* name, u64 to, u64 self) {
                 const char* n2 = symName(m, symIdx);
                 if (!n2 || strcmp(n2, name) != 0) continue;
                 const u64 slot = m->base + tables[t][r].r_offset;
-                if (!writable(slot, 8)) continue;
-                *(volatile u64*)slot = to;
-                count++;
+                if (!readable(slot, 8)) continue;
+                const u64 value = *(volatile u64*)slot;
+                u8 flags = kind;
+                if (value == real) flags |= NX2FPS_SLOT_IS_DEF;
+                if (writable(slot, 8)) flags |= NX2FPS_SLOT_WRITABLE;
+                if (i == defMod) flags |= NX2FPS_SLOT_IN_DEF_MOD;
+                if (moduleOf(value) == i) flags |= NX2FPS_SLOT_LAZY;
+                const bool ok = to && type != R_AARCH64_ABS64 && i != defMod &&
+                                (flags & NX2FPS_SLOT_IS_DEF) && (flags & NX2FPS_SLOT_WRITABLE);
+                if (ok) {
+                    *(volatile u64*)slot = to;
+                    flags |= NX2FPS_SLOT_PATCHED;
+                    count++;
+                }
+                noteSlot(i, type, slot, tables[t][r].r_addend, value, flags);
             }
         }
     }
@@ -426,20 +472,31 @@ static void hook(void) {
     static const char* const kPresent[ApiCount] = {"nvnQueuePresentTexture", "nvn2QueuePresentTexture"};
     static const BootstrapFn kBootWrap[ApiCount] = {bootstrapNvn, bootstrapNvn2};
     static const u32 kFound[ApiCount] = {NX2FPS_NVN_FOUND, NX2FPS_NVN2_FOUND};
+    static const u8 kApiFlag[ApiCount] = {0, NX2FPS_SLOT_NVN2};
 
     u32 patched = 0;
     for (int api = 0; api < ApiCount; api++) {
-        const u64 real = findDefinition(kBootstrap[api], self);
+        u32 defs = 0;
+        int defMod = -1;
+        const u64 real = findDefinition(kBootstrap[api], self, &defs, &defMod);
         if (real) {
             g_block.status |= kFound[api];
+            if (!g_block.def_count) {
+                g_block.def_count = defs;
+                g_block.def_module = (u32)defMod;
+                g_block.def_offset = real - s_mods[defMod].base;
+            }
             s_realBootstrap[api] = (BootstrapFn)real;
-            if (NX2FPS_STAGE >= 2) patched += patchImports(kBootstrap[api], (u64)kBootWrap[api], self);
+            patched += patchImports(kBootstrap[api], real, NX2FPS_STAGE >= 2 ? (u64)kBootWrap[api] : 0,
+                                    self, kApiFlag[api]);
         }
         // a module that imports the present function itself
-        const u64 present = findDefinition(kPresent[api], self);
-        if (present && NX2FPS_STAGE >= 4) {
+        const u64 present = findDefinition(kPresent[api], self, NULL, NULL);
+        if (present) {
             s_realPresentImport[api] = (Fn8)present;
-            const u32 n = patchImports(kPresent[api], (u64)s_presentImportWrap[api], self);
+            const u32 n = patchImports(kPresent[api], present,
+                                       NX2FPS_STAGE >= 4 ? (u64)s_presentImportWrap[api] : 0, self,
+                                       kApiFlag[api] | NX2FPS_SLOT_PRESENT);
             if (n) g_block.status |= NX2FPS_DIRECT_PRESENT;
             patched += n;
         }

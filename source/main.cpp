@@ -312,6 +312,14 @@ void readFps(Stats& s) {
             std::memcpy(last, now6, sizeof(last));
             logLine("fps: block status 0x%02x stage %u modules %u patched %u bootstrap %u gpa %u frames %lu",
                 b.status, b.stage, b.modules, b.patched_slots, b.bootstrap_calls, b.gpa_calls, b.frames);
+            logLine("fps: bootstrap defined in %u module(s), first: module %u +0x%lx; %u slot(s)",
+                b.def_count, b.def_module, b.def_offset, b.slot_count);
+            for (u32 i = 0; i < b.slot_used && i < 8; i++) {
+                const Nx2FpsSlot& e = b.slots[i];
+                logLine("fps:  slot %u: module %u +0x%x type %u addend %ld flags 0x%02x -> module %d +0x%lx", i,
+                    e.module, e.offset, e.type, (long)e.addend, e.flags,
+                    e.value_module == 0xff ? -1 : (int)e.value_module, e.value_offset);
+            }
         }
     }
     if (!(b.status & NX2FPS_PRESENTING)) {
@@ -434,7 +442,7 @@ std::string fpsText(const Stats& s) {
         case Stats::Fps::NoGame: return "kein Spiel";
         case Stats::Fps::NoProcess: return "kein Zugriff (attach?)";
         case Stats::Fps::NoModule: return g_scanInfo[0] ? fmt("Modul fehlt (%s)", g_scanInfo) : "Modul fehlt";
-        case Stats::Fps::Waiting: return fmt("wartet S%u st%02x M%u P%u B%u G%u", s.fpsStage, s.fpsStatus, s.fpsModules,
+        case Stats::Fps::Waiting: return fmt("S%u %02x M%u P%u B%u G%u", s.fpsStage, s.fpsStatus, s.fpsModules,
                                                  s.fpsPatched, s.fpsBoot, s.fpsGpa);
         case Stats::Fps::Ok: break;
     }
