@@ -254,6 +254,31 @@ void updateGame() {
         readControlData(g);
         readPlayLog(g);
     }
+    // No launch in the play log: the time this game process was first seen, kept on the SD card
+    // so the bar's restart of the overlay keeps it (one small write per game start)
+    if (g.tid && !g.launchPosix) {
+        constexpr const char* kSeen = "sdmc:/config/nx2-monitor/game.ini";
+        unsigned long long spid = 0, sposix = 0;
+        if (FILE* f = std::fopen(kSeen, "r")) {
+            if (std::fscanf(f, "pid=%llu posix=%llu", &spid, &sposix) != 2) spid = sposix = 0;
+            std::fclose(f);
+        }
+        if (spid == pid && sposix) {
+            g.launchPosix = sposix;
+        } else {
+            const time_t now = time(nullptr);
+            g.launchPosix = now > 0 ? static_cast<u64>(now) : 0;
+            mkdir("sdmc:/config", 0777);
+            mkdir(kConfigDir, 0777);
+            if (FILE* f = std::fopen(kSeen, "w")) {
+                std::fprintf(f, "pid=%llu posix=%llu\n", static_cast<unsigned long long>(pid),
+                             static_cast<unsigned long long>(g.launchPosix));
+                std::fclose(f);
+            }
+        }
+        logLine("game %s: launch not in the play log, first seen %llu", g.titleId.c_str(),
+                static_cast<unsigned long long>(g.launchPosix));
+    }
     g_game = std::move(g);
     g_peak = Peaks{};
 }
@@ -485,8 +510,10 @@ void refresh(bool mini) {
         }
         TimeCalendarTime ct{};
         (void)ct;
-        u64 posix = 0;
-        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &posix))) s.posix = posix;
+        // (Tesla closes the time service after start-up: newlib's clock, the user system clock as
+        // the play log's timestamps, works without it)
+        const time_t now = time(nullptr);
+        if (now > 0) s.posix = static_cast<u64>(now);
     }
     // peaks since the game started
     if (s.clocks) {
