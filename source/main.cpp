@@ -839,6 +839,12 @@ public:
             const Stats& s = g_stats;
             std::vector<Seg> l;
             auto sep = [&] { if (!l.empty()) l.push_back({"   |   ", cFaint}); };
+            {   // the time first
+                char buf[16] = {};
+                struct tm tmNow;
+                if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0)
+                    l.push_back({buf, cWhite});
+            }
             if (s.clocks) {
                 l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
                 sep(); l.insert(l.end(), {{"GPU ", cDim}, {fmt("%u MHz", s.gpuMHz), cBlue}});
@@ -858,13 +864,6 @@ public:
                 if (s.batInfo) l.push_back({fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)});
             }
             sep(); l.push_back({s.docked ? "TV" : "Handheld", cDim});
-            {
-                char buf[16] = {};
-                struct tm tmNow;
-                if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0) {
-                    sep(); l.push_back({buf, cWhite});
-                }
-            }
 
             const s32 fs = 16, W = static_cast<s32>(tsl::cfg::FramebufferWidth),
                       H = static_cast<s32>(tsl::cfg::FramebufferHeight);

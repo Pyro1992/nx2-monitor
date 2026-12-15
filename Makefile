@@ -42,7 +42,7 @@ include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 #---------------------------------------------------------------------------------
 APP_TITLE	:= NX2 Monitor
 APP_AUTHOR	:= Pyro1992
-APP_VERSION	:= 0.5.0
+APP_VERSION	:= 0.5.1
 TARGET		:= nx2-monitor
 BUILD		:= build
 SOURCES		:= source common
