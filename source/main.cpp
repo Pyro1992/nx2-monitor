@@ -1,29 +1,36 @@
 // NX2 Monitor: a system monitor overlay for Switch 2 (kaiHEN + Ultrahand's nx-ovlloader).
 //
-// It shows what any process with system services can read, for whatever game runs:
-// clocks (clkrst), CPU load per core (idle ticks), temperatures (ts), fan, battery (psm),
-// handheld/TV and the running title. Each value is read
-// best-effort: a service the overlay cannot reach shows "-" and is not asked again.
-// FPS and frame times are not here: they can only be measured inside the game.
+// Full view, two pages (left / right):
+//   1 "Monitor": the running game (name, version, title ID, build ID), clocks, temperatures,
+//     fan and battery, with bars and the peaks since the game started.
+//   2 "Details": play time, battery details and charger, network (Wi-Fi, IP, FTP), system.
+// Mini mode (Y): a small panel that stays on screen in the game; X moves it up or down.
+//
+// Every value is read best-effort: a service the overlay cannot reach shows "-" and is not
+// asked again. Services stay open while the overlay runs; what belongs to a game (name,
+// build ID, play statistics) is read once per game start.
 //
 // The overlay runs in nx-ovlloader's process, which kaiHEN starts under a policy that
 // allows only syscalls 0x01-0x29, 0x34-0x35, 0x40-0x45 and 0x51-0x52: any other one
 // (svcGetSystemInfo, 0x6F, for the RAM pools) ends the loader with every overlay.
-// sdmc:/kaihen/nx2-monitor.log has a line before each service is first used.
+// sdmc:/kaihen/nx2-monitor.log gets a line when a service is first opened, and nothing
+// while it runs (SD writes during a game made it stutter).
 
 #define TESLA_INIT_IMPL
 #include <ultra.hpp>
 #include <tesla.hpp>
 #include <exception_wrap.hpp>
-#include <kaihen.h>
 
-#include "../fpsmod/source/nx2fps_block.h"
+#include "inflate.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string.h>
+#include <sys/stat.h>
+#include <vector>
 #include <string>
 
 namespace {
@@ -39,421 +46,621 @@ void logLine(const char* fmt, ...) {
     std::fclose(f);
 }
 
-// ---------------------------------------------------------------- CPU load per core
+std::string fmt(const char* f, auto... args) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), f, args...);
+    return buf;
+}
 
-constexpr int kMaxCores = 8;
-constexpr u64 kSampleNs = 1'000'000'000ULL;
+size_t cstrLen(const char* s, size_t max) {
+    size_t n = 0;
+    while (n < max && s[n]) n++;
+    return n;
+}
 
-struct CoreSampler {
-    Thread thread{};
-    bool running = false;
-    int core = 0;
-    std::atomic<int> loadPermille{-1};  // -1: unknown
+u64 nowS() { return armGetSystemTick() / armGetSystemTickFreq(); }
+
+// ---------------------------------------------------------------- settings
+
+constexpr const char* kConfigDir = "sdmc:/config/nx2-monitor";
+constexpr const char* kConfigPath = "sdmc:/config/nx2-monitor/config.ini";
+
+struct Settings {
+    bool miniBottom = false;   // mini panel at the bottom instead of the top
+    int page = 0;              // full view page
+} g_cfg;
+
+void loadSettings() {
+    FILE* f = std::fopen(kConfigPath, "r");
+    if (!f) return;
+    char line[96];
+    while (std::fgets(line, sizeof(line), f)) {
+        int v = 0;
+        if (std::sscanf(line, "mini_bottom=%d", &v) == 1) g_cfg.miniBottom = v != 0;
+        else if (std::sscanf(line, "page=%d", &v) == 1) g_cfg.page = (v == 1) ? 1 : 0;
+    }
+    std::fclose(f);
+}
+
+void saveSettings() {
+    mkdir("sdmc:/config", 0777);
+    mkdir(kConfigDir, 0777);
+    FILE* f = std::fopen(kConfigPath, "w");
+    if (!f) return;
+    std::fprintf(f, "mini_bottom=%d\npage=%d\n", g_cfg.miniBottom ? 1 : 0, g_cfg.page);
+    std::fclose(f);
+}
+
+// ---------------------------------------------------------------- services
+
+// A service opened on first use and kept; a failure is remembered and not retried.
+struct Lazy {
+    bool tried = false, ok = false;
+    template <typename F>
+    bool open(const char* name, F init) {
+        if (!tried) {
+            tried = true;
+            const Result rc = init();
+            ok = R_SUCCEEDED(rc);
+            logLine("%s: rc=0x%x", name, rc);
+        }
+        return ok;
+    }
 };
 
-CoreSampler g_cores[kMaxCores];
-std::atomic<bool> g_stopCores{false};
-int g_coreCount = 0;
+Lazy g_clk, g_fan, g_psm, g_nifm, g_ns, g_pdm;
+FanController g_fanCtl{};
+ClkrstSession g_clkSes[3]{};
+bool g_clkSesOk[3]{};
 
-void coreThread(void* arg) {
-    auto* c = static_cast<CoreSampler*>(arg);
-    const u64 freq = armGetSystemTickFreq();
-    while (!g_stopCores.load(std::memory_order_relaxed)) {
-        u64 idle0 = 0, idle1 = 0;
-        // subtype -1: the core this thread runs on (the kernel accepts no other core)
-        if (R_FAILED(svcGetInfo(&idle0, InfoType_IdleTickCount, INVALID_HANDLE, UINT64_MAX))) {
-            c->loadPermille = -1;
-            return;
+void closeServices() {
+    if (g_clk.ok) {
+        for (int i = 0; i < 3; i++)
+            if (g_clkSesOk[i]) clkrstCloseSession(&g_clkSes[i]);
+        clkrstExit();
+    }
+    if (g_fan.ok) {
+        fanControllerClose(&g_fanCtl);
+        fanExit();
+    }
+    if (g_psm.ok) psmExit();
+    if (g_nifm.ok) nifmExit();
+    if (g_ns.ok) nsExit();
+    if (g_pdm.ok) pdmqryExit();
+    g_clk = g_fan = g_psm = g_nifm = g_ns = g_pdm = Lazy{};
+    std::memset(g_clkSesOk, 0, sizeof(g_clkSesOk));
+}
+
+// ---------------------------------------------------------------- the running game
+
+struct Game {
+    u64 pid = 0, tid = 0;
+    bool running = false;
+    std::string titleId, buildId, name, version;
+    u64 launchPosix = 0;        // from the play log; 0: unknown
+    bool stats = false;
+    u32 playMinutes = 0, launches = 0;
+};
+Game g_game;
+
+/// "Titles" of a NACP in the system's language (German first), plain or compressed
+std::string nacpName(const NacpStruct& nacp) {
+    static NacpLanguageEntry entries[32];
+    int count = 16;
+    if (nacp.titles_data_format == 1) {
+        const auto& c = nacp.lang_data.compressed_data;
+        const size_t n = rawinflate::raw(c.buffer, std::min<size_t>(c.buffer_size, sizeof(c.buffer)), entries,
+                                      sizeof(entries));
+        if (n < sizeof(NacpLanguageEntry)) return {};
+        count = static_cast<int>(n / sizeof(NacpLanguageEntry));
+    } else {
+        std::memcpy(entries, nacp.lang_data.lang, sizeof(nacp.lang_data.lang));
+    }
+    // NACP order: 0 AmericanEnglish, 1 BritishEnglish, 2 Japanese, 3 French, 4 German, ...
+    static const int prefer[] = {4, 0, 1};
+    for (int i : prefer)
+        if (i < count && entries[i].name[0]) return std::string(entries[i].name, cstrLen(entries[i].name, sizeof(entries[i].name)));
+    for (int i = 0; i < count; i++)
+        if (entries[i].name[0]) return std::string(entries[i].name, cstrLen(entries[i].name, sizeof(entries[i].name)));
+    return {};
+}
+
+void readControlData(Game& g) {
+    if (!g_ns.open("ns", [] { return nsInitialize(); })) return;
+    auto* d = static_cast<NsApplicationControlData*>(std::malloc(sizeof(NsApplicationControlData)));
+    if (!d) {
+        logLine("ns: no memory for the control data");
+        return;
+    }
+    u64 size = 0;
+    Result rc = nsGetApplicationControlData(NsApplicationControlSource_Storage, g.tid, d, sizeof(*d), &size);
+    if (R_FAILED(rc))
+        rc = nsGetApplicationControlData(NsApplicationControlSource_CacheOnly, g.tid, d, sizeof(*d), &size);
+    if (R_SUCCEEDED(rc) && size >= sizeof(NacpStruct)) {
+        g.name = nacpName(d->nacp);
+        g.version.assign(d->nacp.display_version, cstrLen(d->nacp.display_version, sizeof(d->nacp.display_version)));
+        logLine("ns: %016lX format %u name '%s' version '%s'", g.tid, d->nacp.titles_data_format, g.name.c_str(),
+                g.version.c_str());
+    } else {
+        logLine("ns: %016lX rc=0x%x size %lu", g.tid, rc, size);
+    }
+    std::free(d);
+}
+
+/// The newest launch of @p tid in the play log, as PosixTime
+u64 findLaunch(u64 tid) {
+    s32 total = 0, first = 0, last = 0;
+    if (R_FAILED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) || total <= 0) return 0;
+    static PdmPlayEvent ev[16];
+    // the launch is followed by focus events (HOME, applets): look back up to 128 events
+    for (s32 end = last; end >= first && last - end < 128; end -= 16) {
+        const s32 start = std::max(first, end - 15);
+        s32 out = 0;
+        if (R_FAILED(pdmqryQueryPlayEvent(start, ev, 16, &out)) || out <= 0) return 0;
+        for (s32 i = std::min<s32>(out, end - start + 1) - 1; i >= 0; i--) {
+            const PdmPlayEvent& e = ev[i];
+            if (e.play_event_type != PdmPlayEventType_Applet) continue;
+            const u64 id = (static_cast<u64>(e.event_data.applet.program_id[0]) << 32) | e.event_data.applet.program_id[1];
+            if (id != tid) continue;
+            if (e.event_data.applet.event_type == PdmAppletEventType_Launch) return e.timestamp_user;
+            if (e.event_data.applet.event_type == PdmAppletEventType_Exit) return 0;   // (an older run)
         }
-        const u64 t0 = armGetSystemTick();
-        // short sleeps, so that the overlay closes without waiting a whole second
-        for (int i = 0; i < 10 && !g_stopCores.load(std::memory_order_relaxed); ++i)
-            svcSleepThread(kSampleNs / 10);
-        if (R_FAILED(svcGetInfo(&idle1, InfoType_IdleTickCount, INVALID_HANDLE, UINT64_MAX))) {
-            c->loadPermille = -1;
-            return;
-        }
-        const u64 dt = armGetSystemTick() - t0;
-        if (dt == 0 || freq == 0) continue;
-        const u64 idle = idle1 - idle0;
-        long busy = 1000 - static_cast<long>(idle * 1000 / dt);
-        if (busy < 0) busy = 0;
-        if (busy > 1000) busy = 1000;
-        c->loadPermille = static_cast<int>(busy);
+        if (start == first) break;
+    }
+    return 0;
+}
+
+void readPlayLog(Game& g) {
+    if (!g_pdm.open("pdm:qry", [] { return pdmqryInitialize(); })) return;
+    g.launchPosix = findLaunch(g.tid);
+    PdmPlayStatistics st{};
+    if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationId(g.tid, false, &st))) {
+        g.stats = true;
+        g.playMinutes = static_cast<u32>(st.playtime / 60000000000ULL);
+        g.launches = st.total_launches;
     }
 }
 
-void startCoreSamplers() {
-    u64 mask = 0;
-    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) mask = 0;
-    logLine("core mask 0x%016lx", mask);
-    s32 prio = 0x2C;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    g_stopCores = false;
-    g_coreCount = 0;
-    for (int core = 0; core < kMaxCores; ++core) {
-        if (!(mask & (1ULL << core))) continue;
-        CoreSampler& c = g_cores[g_coreCount];
-        c.core = core;
-        c.loadPermille = -1;
-        if (R_SUCCEEDED(threadCreate(&c.thread, coreThread, &c, nullptr, 0x2000, prio, core)) &&
-            R_SUCCEEDED(threadStart(&c.thread))) {
-            c.running = true;
-            ++g_coreCount;
-        } else {
-            threadClose(&c.thread);
-        }
-    }
-}
+struct Peaks {
+    u32 cpu = 0, gpu = 0, emc = 0;
+    float soc = 0.f, pcb = 0.f, bat = 0.f, fan = 0.f;
+} g_peak;
 
-void stopCoreSamplers() {
-    g_stopCores = true;
-    for (int i = 0; i < g_coreCount; ++i) {
-        if (!g_cores[i].running) continue;
-        threadWaitForExit(&g_cores[i].thread);
-        threadClose(&g_cores[i].thread);
-        g_cores[i].running = false;
+void updateGame() {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) {
+        if (g_game.running) g_game = Game{};
+        return;
     }
-    g_coreCount = 0;
+    if (g_game.running && pid == g_game.pid) return;
+    Game g;
+    g.pid = pid;
+    g.running = true;
+    if (R_FAILED(pmdmntGetProgramId(&g.tid, pid))) g.tid = 0;
+    g.titleId = fmt("%016lX", g.tid);
+    const std::string bid = ult::getBuildIdAsString();
+    if (bid != ult::NULL_STR) g.buildId = bid;
+    if (g.tid) {
+        readControlData(g);
+        readPlayLog(g);
+    }
+    g_game = std::move(g);
+    g_peak = Peaks{};
 }
 
 // ---------------------------------------------------------------- the other values
 
-bool g_clkOk = true, g_clkInit = false;
-bool g_fanOk = true, g_fanInit = false;
-FanController g_fan{};
-
 struct Stats {
     bool docked = false;
-    std::string titleId;
     bool clocks = false;
     u32 cpuMHz = 0, gpuMHz = 0, emcMHz = 0;
     bool soc = false, pcb = false;
     float socC = 0.f, pcbC = 0.f;
     bool fan = false;
-    float fanLevel = 0.f;
+    float fanPct = 0.f;
     bool battery = false;
     u32 batteryPct = 0;
     bool charging = false;
-    // the frame rate, from the in-game module (fpsmod)
-    enum class Fps { NoGame, NoProcess, NoModule, Waiting, Ok } fps = Fps::NoGame;
-    float fpsValue = 0.f;
-    float frameMs = 0.f, frameMaxMs = 0.f;
-    u32 fpsStatus = 0;
-    u32 fpsStage = 0, fpsModules = 0, fpsPatched = 0, fpsBoot = 0, fpsGpa = 0;
+    bool batInfo = false;
+    float batC = 0.f, batV = 0.f, batHealth = 0.f;
+    PsmChargerType charger = PsmChargerType_Unconnected;
+    float chgV = 0.f, chgA = 0.f;
+    // network
+    bool net = false;
+    int wifiBars = -1;             // 0-3, -1: no Wi-Fi
+    bool ethernet = false;
+    std::string ssid, ip;
+    u64 posix = 0;                 // the user clock, for the play time
 };
-
 Stats g_stats;
 
-// ---------------------------------------------------------------- frame rate
-//
-// The in-game module keeps an Nx2FpsBlock at the start of its read-write data. RO's
-// ro:dmnt gives the game's process handle (while RO holds it: kaiHEN's attach, or this
-// module in its place) and reads the game's code and data. The handle keeps the
-// game's memory allocated after it exits, so it is closed as soon as the game changes
-// and when the overlay closes.
+struct Static {
+    bool read = false;
+    std::string firmware, kaihen;
+    int ftpPort = -1;
+    std::string ftpName;
+} g_static;
 
-struct FpsReader {
-    Service ro{};
-    bool roOpen = false;
-    u64 pid = 0;
-    Handle proc = INVALID_HANDLE;
-    u64 block = 0;
-    u64 retryAt = 0;          // tick of the next attempt after a failure
-    Stats::Fps lastFail = Stats::Fps::NoGame;
-    u64 lastFrames = 0;
-    u64 lastFramesTick = 0;
-};
-
-FpsReader g_fps;
-
-void fpsDropProcess() {
-    if (g_fps.proc != INVALID_HANDLE) svcCloseHandle(g_fps.proc);
-    g_fps.proc = INVALID_HANDLE;
-    g_fps.block = 0;
-    g_fps.pid = 0;
-    g_fps.lastFrames = 0;
-    g_fps.lastFramesTick = 0;
+/// The value of "key=" in an ini file, or -1
+int iniInt(const char* path, const char* key) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return -1;
+    char line[160];
+    int v = -1;
+    const size_t kl = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (std::strncmp(p, key, kl) == 0) {
+            p += kl;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '=' || *p == ':') {
+                p++;
+                while (*p == ' ' || *p == '=') p++;
+                v = std::atoi(p);
+                break;
+            }
+        }
+    }
+    std::fclose(f);
+    return v;
 }
 
-void fpsClose() {
-    fpsDropProcess();
-    if (g_fps.roOpen) serviceClose(&g_fps.ro);
-    g_fps.roOpen = false;
+bool exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0;
 }
 
-char g_scanInfo[64] = "";   // what the last search saw, shown with "Modul fehlt"
-
-u64 findBlock(Handle proc) {
-    // Every readable region is looked at (not only CodeMutable): RO reads code and data,
-    // and refuses the rest, which costs one request each.
-    // The heap (thousands of regions in some games: OoT's lies before its code), the alias
-    // and the stack regions hold no module: each is passed in one step.
-    struct { u64 start, end; } skip[3] = {};
-    const u32 kinds[3][2] = {{InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
-                             {InfoType_AliasRegionAddress, InfoType_AliasRegionSize},
-                             {InfoType_StackRegionAddress, InfoType_StackRegionSize}};
-    for (int i = 0; i < 3; i++) {
-        u64 a = 0, sz = 0;
-        if (R_SUCCEEDED(svcGetInfo(&a, kinds[i][0], proc, 0)) && R_SUCCEEDED(svcGetInfo(&sz, kinds[i][1], proc, 0)))
-            skip[i] = {a, a + sz};
-    }
-    logLine("fps: heap 0x%lx-0x%lx alias 0x%lx-0x%lx stack 0x%lx-0x%lx", skip[0].start, skip[0].end,
-            skip[1].start, skip[1].end, skip[2].start, skip[2].end);
-    u64 addr = 0;
-    int regions = 0, code = 0, read = 0;
-    int types[32] = {};
-    for (int guard = 0; guard < 4096; guard++) {
-        bool jumped = false;
-        for (const auto& r : skip)
-            if (r.end > r.start && addr >= r.start && addr < r.end) {
-                addr = r.end;
-                jumped = true;
-            }
-        if (jumped && addr == 0) break;
-        MemoryInfo mi{};
-        if (R_FAILED(kaihenQueryApplicationMemory(&g_fps.ro, proc, addr, &mi))) break;
-        regions++;
-        if ((mi.type & 0xff) < 32 && (mi.perm & Perm_R)) types[mi.type & 0xff]++;
-        if ((mi.perm & Perm_R) && mi.size >= sizeof(Nx2FpsBlock) && mi.type != MemType_Unmapped) {
-            if (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable) code++;
-            char magic[8];
-            const Result rrc = kaihenReadApplicationMemory(&g_fps.ro, proc, mi.addr, magic, sizeof(magic));
-            if (R_FAILED(rrc) && (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable) && code <= 3)
-                logLine("fps: read 0x%lx (type %u perm %u size 0x%lx): rc=0x%x", mi.addr, mi.type, mi.perm, mi.size, rrc);
-            if (R_SUCCEEDED(rrc) && code <= 40 && mi.type == MemType_CodeMutable)
-                logLine("fps: 0x%lx type %u perm %u size 0x%lx: %02x%02x%02x%02x%02x%02x%02x%02x", mi.addr, mi.type,
-                        mi.perm, mi.size, (u8)magic[0], (u8)magic[1], (u8)magic[2], (u8)magic[3], (u8)magic[4],
-                        (u8)magic[5], (u8)magic[6], (u8)magic[7]);
-            if (R_SUCCEEDED(rrc)) {
-                read++;
-                if (std::memcmp(magic, NX2FPS_MAGIC, sizeof(magic)) == 0) {
-                    logLine("fps: block at 0x%lx, type %u perm %u (%d regions looked at)", mi.addr,
-                            mi.type, mi.perm, regions);
-                    g_scanInfo[0] = 0;
-                    return mi.addr;
-                }
-            }
-        }
-        const u64 next = mi.addr + mi.size;
-        if (next <= addr || next == 0) break;
-        addr = next;
-    }
-    std::snprintf(g_scanInfo, sizeof(g_scanInfo), "%d Ber., %d Code, %d gelesen", regions, code, read);
-    char t[160];
-    int n = 0;
-    for (int i = 0; i < 32 && n < (int)sizeof(t) - 12; i++)
-        if (types[i]) n += std::snprintf(t + n, sizeof(t) - n, " %d:%d", i, types[i]);
-    logLine("fps: no block (%d regions, %d code, %d read; readable types%s)", regions, code, read, t);
-    return 0;
-}
-
-void readFps(Stats& s) {
-    const u64 now = armGetSystemTick();
-    const u64 freq = armGetSystemTickFreq();
-    u64 pid = 0;
-    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) {
-        if (g_fps.pid) fpsDropProcess();
-        s.fps = Stats::Fps::NoGame;
-        return;
-    }
-    if (pid != g_fps.pid) {
-        fpsDropProcess();
-        g_fps.pid = pid;
-        g_fps.retryAt = 0;
-    }
-    if (g_fps.block == 0) {
-        if (now < g_fps.retryAt) {
-            s.fps = g_fps.lastFail;
-            return;
-        }
-        g_fps.retryAt = now + 3 * freq;
-        if (!g_fps.roOpen) {
-            const Result rc = kaihenOpenProcessMemoryService(&g_fps.ro);
-            logLine("fps: ro:dmnt rc=0x%x", rc);
-            if (R_FAILED(rc)) {
-                s.fps = g_fps.lastFail = Stats::Fps::NoProcess;
-                return;
-            }
-            g_fps.roOpen = true;
-        }
-        if (g_fps.proc == INVALID_HANDLE) {
-            const Result rc = kaihenGetApplicationProcess(&g_fps.ro, pid, &g_fps.proc);
-            if (R_FAILED(rc)) {
-                logLine("fps: process %lu: rc=0x%x", pid, rc);
-                g_fps.proc = INVALID_HANDLE;
-                s.fps = g_fps.lastFail = Stats::Fps::NoProcess;
-                return;
-            }
-        }
-        g_fps.block = findBlock(g_fps.proc);
-        if (g_fps.block == 0) {
-            s.fps = g_fps.lastFail = Stats::Fps::NoModule;
-            return;
+void readStatic() {
+    if (g_static.read) return;
+    g_static.read = true;
+    SetSysFirmwareVersion fw{};
+    if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+        g_static.firmware.assign(fw.display_version, cstrLen(fw.display_version, sizeof(fw.display_version)));
+    // kaiHEN's release version: the first "version" in kaihen/system.json
+    if (FILE* f = std::fopen("sdmc:/kaihen/system.json", "r")) {
+        char buf[512];
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        std::fclose(f);
+        if (const char* p = std::strstr(buf, "\"version\"")) {
+            p = std::strchr(p + 9, '"');
+            const char* e = p ? std::strchr(p + 1, '"') : nullptr;
+            if (p && e) g_static.kaihen.assign(p + 1, e);
         }
     }
-    Nx2FpsBlock b{};
-    if (R_FAILED(kaihenReadApplicationMemory(&g_fps.ro, g_fps.proc, g_fps.block, &b, sizeof(b))) ||
-        std::memcmp(b.magic, NX2FPS_MAGIC, sizeof(b.magic)) != 0) {
-        fpsDropProcess();
-        s.fps = Stats::Fps::NoModule;
-        return;
+    // FTP: ftpsrv (its own config), sys-ftpd, or sphaira's built-in server (port 5000 unless set)
+    int port = iniInt("sdmc:/config/ftpsrv/config.ini", "port");
+    if (port > 0) {
+        g_static.ftpPort = port;
+        g_static.ftpName = "ftpsrv";
+    } else if ((port = iniInt("sdmc:/config/sys-ftpd/config.ini", "port")) > 0) {
+        g_static.ftpPort = port;
+        g_static.ftpName = "sys-ftpd";
+    } else if (iniInt("sdmc:/config/sphaira/config.ini", "ftp_enabled") == 1) {
+        port = iniInt("sdmc:/config/sphaira/config.ini", "port");
+        g_static.ftpPort = port > 0 ? port : 5000;
+        g_static.ftpName = "sphaira";
     }
-    s.fpsStatus = b.status;
-    s.fpsStage = b.stage;
-    s.fpsModules = b.modules;
-    s.fpsPatched = b.patched_slots;
-    s.fpsBoot = b.bootstrap_calls;
-    s.fpsGpa = b.gpa_calls;
-    {
-        static u32 last[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
-        const u32 now6[6] = {b.status, b.stage, b.modules, b.patched_slots, b.bootstrap_calls, b.gpa_calls};
-        if (std::memcmp(last, now6, sizeof(last)) != 0) {
-            std::memcpy(last, now6, sizeof(last));
-            logLine("fps: block status 0x%02x stage %u modules %u patched %u bootstrap %u gpa %u frames %lu",
-                b.status, b.stage, b.modules, b.patched_slots, b.bootstrap_calls, b.gpa_calls, b.frames);
-            logLine("fps: bootstrap defined in %u module(s), first: module %u +0x%lx; %u slot(s)",
-                b.def_count, b.def_module, b.def_offset, b.slot_count);
-            for (u32 i = 0; i < b.slot_used && i < 8; i++) {
-                const Nx2FpsSlot& e = b.slots[i];
-                logLine("fps:  slot %u: module %u +0x%x type %u addend %ld flags 0x%02x -> module %d +0x%lx", i,
-                    e.module, e.offset, e.type, (long)e.addend, e.flags,
-                    e.value_module == 0xff ? -1 : (int)e.value_module, e.value_offset);
-            }
-        }
-    }
-    if (!(b.status & NX2FPS_PRESENTING)) {
-        s.fps = Stats::Fps::Waiting;
-        return;
-    }
-    s.fps = Stats::Fps::Ok;
-    // no present for a second: the game shows nothing new (paused, loading, HOME)
-    if (b.frames != g_fps.lastFrames) {
-        g_fps.lastFrames = b.frames;
-        g_fps.lastFramesTick = now;
-    }
-    if (g_fps.lastFramesTick && now - g_fps.lastFramesTick > freq) {
-        s.fpsValue = 0.f;
-        return;
-    }
-    s.fpsValue = b.fps_x100 / 100.f;
-    s.frameMs = b.frametime_us / 1000.f;
-    s.frameMaxMs = b.frametime_max_us / 1000.f;
+    logLine("static: firmware '%s' kaihen '%s' ftp %s:%d", g_static.firmware.c_str(), g_static.kaihen.c_str(),
+            g_static.ftpName.c_str(), g_static.ftpPort);
 }
 
 void readClocks(Stats& s) {
-    if (!g_clkOk) return;
-    if (!g_clkInit) {
-        g_clkInit = true;
-        logLine("clkrst: init");
-        const Result rc = clkrstInitialize();
-        logLine("clkrst: rc=0x%x", rc);
-        g_clkOk = R_SUCCEEDED(rc);
-        if (!g_clkOk) return;
+    static const PcvModuleId ids[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+    if (!g_clk.tried) {
+        if (g_clk.open("clkrst", [] { return clkrstInitialize(); }))
+            for (int i = 0; i < 3; i++) g_clkSesOk[i] = R_SUCCEEDED(clkrstOpenSession(&g_clkSes[i], ids[i], 3));
     }
-    const struct { PcvModuleId id; u32* out; } mods[] = {
-        {PcvModuleId_CpuBus, &s.cpuMHz}, {PcvModuleId_GPU, &s.gpuMHz}, {PcvModuleId_EMC, &s.emcMHz}};
-    for (const auto& m : mods) {
-        ClkrstSession ses{};
-        if (R_SUCCEEDED(clkrstOpenSession(&ses, m.id, 3))) {
-            u32 hz = 0;
-            if (R_SUCCEEDED(clkrstGetClockRate(&ses, &hz))) {
-                *m.out = hz / 1000000u;
-                s.clocks = true;
-            }
-            clkrstCloseSession(&ses);
+    if (!g_clk.ok) return;
+    u32* out[3] = {&s.cpuMHz, &s.gpuMHz, &s.emcMHz};
+    for (int i = 0; i < 3; i++) {
+        u32 hz = 0;
+        if (g_clkSesOk[i] && R_SUCCEEDED(clkrstGetClockRate(&g_clkSes[i], &hz))) {
+            *out[i] = hz / 1000000u;
+            s.clocks = true;
         }
-    }
-    if (!s.clocks) {
-        clkrstExit();
-        g_clkOk = false;
     }
 }
 
 void readFan(Stats& s) {
-    if (!g_fanOk) return;
-    if (!g_fanInit) {
-        g_fanInit = true;
-        logLine("fan: init");
-        const Result rc = fanInitialize();
-        logLine("fan: rc=0x%x", rc);
-        g_fanOk = R_SUCCEEDED(rc);
-        if (g_fanOk && R_FAILED(fanOpenController(&g_fan, 0x3D000001))) {
-            fanExit();
-            g_fanOk = false;
-        }
-        if (!g_fanOk) return;
-    }
+    if (!g_fan.open("fan", [] {
+            Result rc = fanInitialize();
+            if (R_SUCCEEDED(rc)) {
+                rc = fanOpenController(&g_fanCtl, 0x3D000001);
+                if (R_FAILED(rc)) fanExit();
+            }
+            return rc;
+        }))
+        return;
     float lvl = 0.f;
-    if (R_SUCCEEDED(fanControllerGetRotationSpeedLevel(&g_fan, &lvl))) {
-        s.fanLevel = lvl;
+    if (R_SUCCEEDED(fanControllerGetRotationSpeedLevel(&g_fanCtl, &lvl))) {
+        s.fanPct = lvl * 100.f;
         s.fan = true;
     }
 }
 
-void refresh() {
-    Stats s;
-    s.docked = ult::consoleIsDocked();
-    s.titleId = ult::getTitleIdAsString();
+void readBattery(Stats& s) {
+    s.battery = ult::powerGetDetails(&s.batteryPct, &s.charging);
+    if (s.batteryPct > 100) s.batteryPct = 100;
+    if (!g_psm.open("psm", [] { return psmInitialize(); })) return;
+    PsmBatteryChargeInfoFields f{};
+    if (R_FAILED(psmGetBatteryChargeInfoFields(&f))) return;
+    // plausible values only: the layout could differ on a newer system
+    const float c = f.temperature_celcius / 1000.f, v = f.battery_charge_milli_voltage / 1000.f,
+                age = f.battery_age_percentage / 1000.f;
+    if (c < -20.f || c > 100.f || v < 2.5f || v > 5.5f || age <= 0.f || age > 120.f) return;
+    s.batInfo = true;
+    s.batC = c;
+    s.batV = v;
+    s.batHealth = age;
+    s.charger = f.charger_type;
+    s.chgV = f.charger_input_voltage_limit / 1000.f;
+    s.chgA = f.charger_input_current_limit / 1000.f;
+}
+
+void readNetwork(Stats& s) {
+    if (!g_nifm.open("nifm", [] { return nifmInitialize(NifmServiceType_User); })) return;
+    NifmInternetConnectionType type{};
+    u32 strength = 0;
+    NifmInternetConnectionStatus status{};
+    if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &strength, &status))) {
+        s.net = true;
+        if (type == NifmInternetConnectionType_WiFi) s.wifiBars = static_cast<int>(std::min<u32>(strength, 3));
+        s.ethernet = type == NifmInternetConnectionType_Ethernet;
+    }
+    u32 ip = 0;
+    if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip)
+        s.ip = fmt("%u.%u.%u.%u", ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, ip >> 24);
+    if (s.wifiBars >= 0) {
+        static NifmNetworkProfileData profile;
+        if (R_SUCCEEDED(nifmGetCurrentNetworkProfile(&profile))) {
+            const auto& w = profile.wireless_setting_data;
+            s.ssid.assign(w.ssid, std::min<size_t>(w.ssid_len, sizeof(w.ssid) - 1));
+        }
+    }
+}
+
+/// Everything, or (mini) only what the mini panel shows
+void refresh(bool mini) {
+    static u64 lastSlow = 0;
+    Stats s = g_stats;
+    s.clocks = s.soc = s.pcb = s.fan = false;
     readClocks(s);
     s.soc = R_SUCCEEDED(ult::ReadSocTemperature(&s.socC, false));
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
-    s.battery = ult::powerGetDetails(&s.batteryPct, &s.charging);
-    readFps(s);
-    g_stats = std::move(s);
-}
-
-void closeServices() {
-    stopCoreSamplers();
-    fpsClose();
-    if (g_fanInit && g_fanOk) {
-        fanControllerClose(&g_fan);
-        fanExit();
+    // the rest changes slowly: every 2 s
+    const u64 t = nowS();
+    if (lastSlow == 0 || t - lastSlow >= 2) {
+        lastSlow = t;
+        s.docked = ult::consoleIsDocked();
+        s.batInfo = false;
+        readBattery(s);
+        updateGame();
+        if (!mini) {
+            readStatic();
+            s.net = false;
+            s.wifiBars = -1;
+            s.ethernet = false;
+            s.ssid.clear();
+            s.ip.clear();
+            readNetwork(s);
+        }
+        TimeCalendarTime ct{};
+        (void)ct;
+        u64 posix = 0;
+        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &posix))) s.posix = posix;
     }
-    if (g_clkInit && g_clkOk) clkrstExit();
-    g_fanInit = g_clkInit = false;
-    g_fanOk = g_clkOk = true;
+    // peaks since the game started
+    if (s.clocks) {
+        g_peak.cpu = std::max(g_peak.cpu, s.cpuMHz);
+        g_peak.gpu = std::max(g_peak.gpu, s.gpuMHz);
+        g_peak.emc = std::max(g_peak.emc, s.emcMHz);
+    }
+    if (s.soc) g_peak.soc = std::max(g_peak.soc, s.socC);
+    if (s.pcb) g_peak.pcb = std::max(g_peak.pcb, s.pcbC);
+    if (s.batInfo) g_peak.bat = std::max(g_peak.bat, s.batC);
+    if (s.fan) g_peak.fan = std::max(g_peak.fan, s.fanPct);
+    g_stats = std::move(s);
 }
 
 // ---------------------------------------------------------------- drawing
 
-std::string fmt(const char* f, auto... args) {
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), f, args...);
-    return buf;
+using tsl::Color;
+// 4-bit RGBA
+const Color cWhite(0xF, 0xF, 0xF, 0xF);
+const Color cDim(0xA, 0xA, 0xB, 0xF);
+const Color cFaint(0x6, 0x6, 0x7, 0xF);
+const Color cGreen(0x4, 0xE, 0x6, 0xF);
+const Color cYellow(0xF, 0xC, 0x3, 0xF);
+const Color cOrange(0xF, 0x8, 0x2, 0xF);
+const Color cRed(0xF, 0x4, 0x4, 0xF);
+const Color cCyan(0x4, 0xD, 0xF, 0xF);
+const Color cBlue(0x5, 0x9, 0xF, 0xF);
+const Color cPurple(0xB, 0x7, 0xF, 0xF);
+const Color cTrack(0x3, 0x3, 0x4, 0xC);
+
+Color tempColor(float c) {
+    if (c >= 80.f) return cRed;
+    if (c >= 70.f) return cOrange;
+    if (c >= 60.f) return cYellow;
+    return cGreen;
+}
+Color batteryColor(u32 pct) {
+    if (pct <= 15) return cRed;
+    if (pct <= 30) return cYellow;
+    return cGreen;
+}
+Color fanColor(float pct) {
+    if (pct >= 80.f) return cOrange;
+    if (pct >= 50.f) return cYellow;
+    return cCyan;
 }
 
-tsl::Color loadColor(int permille) {
-    if (permille >= 900) return tsl::Color(0xF, 0x4, 0x4, 0xF);
-    if (permille >= 600) return tsl::Color(0xF, 0xC, 0x3, 0xF);
-    return tsl::Color(0x4, 0xE, 0x6, 0xF);
+std::string hm(u64 seconds) {
+    const u64 h = seconds / 3600, m = (seconds / 60) % 60;
+    return h ? fmt("%lu h %02lu min", h, m) : fmt("%lu min", m);
 }
 
-tsl::Color tempColor(float c) {
-    if (c >= 80.f) return tsl::Color(0xF, 0x4, 0x4, 0xF);
-    if (c >= 65.f) return tsl::Color(0xF, 0xC, 0x3, 0xF);
-    return tsl::defaultTextColor;
-}
-
-/// The frame rate as text: the value, or why there is none
-std::string fpsText(const Stats& s) {
-    switch (s.fps) {
-        case Stats::Fps::NoGame: return "kein Spiel";
-        case Stats::Fps::NoProcess: return "kein Zugriff (attach?)";
-        case Stats::Fps::NoModule: return g_scanInfo[0] ? fmt("Modul fehlt (%s)", g_scanInfo) : "Modul fehlt";
-        case Stats::Fps::Waiting: return fmt("S%u %02x M%u P%u B%u G%u", s.fpsStage, s.fpsStatus, s.fpsModules,
-                                                 s.fpsPatched, s.fpsBoot, s.fpsGpa);
-        case Stats::Fps::Ok: break;
+std::string truncate(tsl::gfx::Renderer* r, const std::string& s, s32 maxW, u32 size) {
+    if (r->getTextDimensions(s, false, size).first <= maxW) return s;
+    std::string t = s;
+    while (!t.empty() && r->getTextDimensions(t + "…", false, size).first > maxW) {
+        // drop one UTF-8 character
+        size_t n = t.size() - 1;
+        while (n > 0 && (static_cast<unsigned char>(t[n]) & 0xC0) == 0x80) n--;
+        t.resize(n);
     }
-    return fmt("%.1f", s.fpsValue);
+    return t + "…";
 }
 
-tsl::Color fpsColor(const Stats& s) {
-    if (s.fps != Stats::Fps::Ok) return tsl::unfocusedColor;
-    if (s.fpsValue >= 55.f) return tsl::Color(0x4, 0xE, 0x6, 0xF);
-    if (s.fpsValue >= 28.f) return tsl::Color(0xF, 0xC, 0x3, 0xF);
-    return tsl::Color(0xF, 0x4, 0x4, 0xF);
+// A row: label, value, an optional bar (fraction 0-1, colour, peak marker)
+struct Painter {
+    tsl::gfx::Renderer* r;
+    s32 x, w, cy;
+    s32 lx() const { return x + 20; }
+    s32 vx() const { return x + 128; }
+    s32 bx() const { return x + 262; }
+    s32 bw() const { return w - (262 + 24); }
+
+    void section(const char* name, Color accent, const std::string& right = {}) {
+        cy += 8;
+        r->drawRect(lx(), cy - 15, 4, 18, accent);
+        r->drawString(name, false, lx() + 12, cy, 19, cWhite);
+        if (!right.empty()) {
+            const s32 tw = r->getTextDimensions(right, false, 15).first;
+            r->drawString(right, false, x + w - 22 - tw, cy, 15, cDim);
+        }
+        cy += 27;
+    }
+    void row(const char* label, const std::string& value, Color c, float bar = -1.f, Color barColor = cGreen,
+             float peak = -1.f) {
+        r->drawString(label, false, lx(), cy, 16, cDim);
+        r->drawString(value, false, vx(), cy, 16, c);
+        if (bar >= 0.f) drawBar(bar, barColor, peak);
+        cy += 24;
+    }
+    void drawBar(float f, Color c, float peak) {
+        f = std::clamp(f, 0.f, 1.f);
+        const s32 by = cy - 10, bh = 8, bwid = bw();
+        r->drawRoundedRect(bx(), by, bwid, bh, 4, cTrack);
+        const s32 fw = static_cast<s32>(bwid * f);
+        if (fw >= 4) r->drawRoundedRect(bx(), by, fw, bh, 4, c);
+        if (peak >= 0.f) {
+            const s32 px = bx() + static_cast<s32>(bwid * std::clamp(peak, 0.f, 1.f));
+            r->drawRect(std::min(px, bx() + bwid - 2), by - 3, 2, bh + 6, cWhite);
+        }
+    }
+    void text(const std::string& s, Color c, u32 size = 16, s32 indent = 0) {
+        r->drawString(s, false, lx() + indent, cy, size, c);
+        cy += size + 8;
+    }
+};
+
+// nominal maxima for the bars: Switch 2 stock clocks reach about these (overclocks pass them)
+constexpr float kCpuMax = 2000.f, kGpuMax = 1400.f, kEmcMax = 3200.f;
+float tempFrac(float c) { return (c - 25.f) / (95.f - 25.f); }
+
+void drawPageMonitor(Painter& p) {
+    const Stats& s = g_stats;
+    const Game& g = g_game;
+    const std::string na = "-";
+
+    p.section("Spiel", cCyan, g.running && !g.version.empty() ? "v" + g.version : std::string());
+    if (g.running) {
+        const std::string name = g.name.empty() ? "unbekannt" : g.name;
+        p.r->drawString(truncate(p.r, name, p.w - 44, 20), false, p.lx(), p.cy, 20, cWhite);
+        p.cy += 28;
+        p.row("Title-ID", g.titleId, cCyan);
+        p.row("Build-ID", g.buildId.empty() ? na : g.buildId, cCyan);
+    } else {
+        p.text("Kein Spiel geöffnet", cDim);
+    }
+
+    p.section("Leistung", cPurple, s.docked ? "TV-Modus" : "Handheld");
+    p.row("CPU", s.clocks && s.cpuMHz ? fmt("%u MHz", s.cpuMHz) : na, cWhite, s.cpuMHz / kCpuMax, cPurple,
+          g_peak.cpu / kCpuMax);
+    p.row("GPU", s.clocks && s.gpuMHz ? fmt("%u MHz", s.gpuMHz) : na, cWhite, s.gpuMHz / kGpuMax, cBlue,
+          g_peak.gpu / kGpuMax);
+    p.row("RAM", s.clocks && s.emcMHz ? fmt("%u MHz", s.emcMHz) : na, cWhite, s.emcMHz / kEmcMax, cCyan,
+          g_peak.emc / kEmcMax);
+
+    p.section("Temperatur", cOrange,
+              g_peak.soc > 0.f ? fmt("max SoC %.0f°C", g_peak.soc) : std::string());
+    p.row("SoC", s.soc ? fmt("%.1f °C", s.socC) : na, s.soc ? tempColor(s.socC) : cDim,
+          s.soc ? tempFrac(s.socC) : -1.f, tempColor(s.socC), tempFrac(g_peak.soc));
+    p.row("Platine", s.pcb ? fmt("%.1f °C", s.pcbC) : na, s.pcb ? tempColor(s.pcbC) : cDim,
+          s.pcb ? tempFrac(s.pcbC) : -1.f, tempColor(s.pcbC), tempFrac(g_peak.pcb));
+    if (s.batInfo)
+        p.row("Akku", fmt("%.1f °C", s.batC), tempColor(s.batC + 15.f), tempFrac(s.batC), tempColor(s.batC + 15.f),
+              tempFrac(g_peak.bat));
+    p.row("Lüfter", s.fan ? fmt("%.0f %%", s.fanPct) : na, s.fan ? fanColor(s.fanPct) : cDim,
+          s.fan ? s.fanPct / 100.f : -1.f, fanColor(s.fanPct), g_peak.fan / 100.f);
+
+    p.section("Akku", cGreen, s.charging ? "lädt" : std::string());
+    p.row("Ladung", s.battery ? fmt("%u %%", s.batteryPct) : na, s.battery ? batteryColor(s.batteryPct) : cDim,
+          s.battery ? s.batteryPct / 100.f : -1.f, batteryColor(s.batteryPct));
+}
+
+const char* chargerName(PsmChargerType t) {
+    switch (t) {
+        case PsmChargerType_EnoughPower: return "Netzteil";
+        case PsmChargerType_LowPower: return "schwaches Netzteil";
+        case PsmChargerType_NotSupported: return "nicht unterstützt";
+        default: return nullptr;
+    }
+}
+
+void drawPageDetails(Painter& p) {
+    const Stats& s = g_stats;
+    const Game& g = g_game;
+    const std::string na = "-";
+
+    p.section("Spielzeit", cCyan);
+    if (g.running) {
+        p.row("Läuft seit", g.launchPosix && s.posix > g.launchPosix ? hm(s.posix - g.launchPosix) : na, cWhite);
+        p.row("Gesamt", g.stats ? fmt("%u h %02u min", g.playMinutes / 60, g.playMinutes % 60) : na, cWhite);
+        p.row("Starts", g.stats ? fmt("%u", g.launches) : na, cWhite);
+    } else {
+        p.text("Kein Spiel geöffnet", cDim);
+    }
+
+    p.section("Akku", cGreen);
+    if (s.batInfo) {
+        p.row("Spannung", fmt("%.2f V", s.batV), cWhite);
+        p.row("Zustand", fmt("%.1f %%", s.batHealth), s.batHealth >= 80.f ? cGreen : s.batHealth >= 60.f ? cYellow : cRed);
+        const char* ch = chargerName(s.charger);
+        if (ch && s.chgV > 0.f && s.chgA > 0.f)
+            p.row("Laden", fmt("%s %.0f V / %.1f A (%.0f W)", ch, s.chgV, s.chgA, s.chgV * s.chgA), cWhite);
+        else
+            p.row("Laden", ch ? ch : "nicht angeschlossen", ch ? cWhite : cDim);
+    } else {
+        p.row("Details", na, cDim);
+    }
+
+    p.section("Netzwerk", cBlue);
+    if (s.wifiBars >= 0) {
+        static const char* const bars[4] = {"schwach", "mittel", "gut", "sehr gut"};
+        const Color bc = s.wifiBars >= 2 ? cGreen : s.wifiBars == 1 ? cYellow : cRed;
+        p.row("WLAN", truncate(p.r, s.ssid.empty() ? "verbunden" : s.ssid, p.w - 160 - 90, 16), cWhite,
+              (s.wifiBars + 1) / 4.f, bc);
+        p.r->drawString(bars[s.wifiBars], false, p.bx(), p.cy - 24 - 12, 12, bc);
+    } else {
+        p.row("Verbindung", s.ethernet ? "LAN" : (s.net ? "keine" : na), s.ethernet ? cWhite : cDim);
+    }
+    p.row("IP", s.ip.empty() ? na : s.ip, s.ip.empty() ? cDim : cCyan);
+    if (g_static.ftpPort > 0)
+        p.row("FTP", s.ip.empty() ? fmt("Port %d (%s)", g_static.ftpPort, g_static.ftpName.c_str())
+                                  : fmt("%s:%d", s.ip.c_str(), g_static.ftpPort),
+              s.ip.empty() ? cDim : cCyan);
+
+    p.section("System", cPurple);
+    p.row("Firmware", g_static.firmware.empty() ? na : g_static.firmware, cWhite);
+    p.row("kaiHEN", g_static.kaihen.empty() ? na : g_static.kaihen, cWhite);
+    p.row("Overlay", APP_VERSION, cWhite);
+    if (g_static.ftpPort > 0 && g_static.ftpName == "sphaira")
+        p.text("FTP läuft nur, solange sphaira offen ist", cFaint, 13);
 }
 
 class MonitorGui : public tsl::Gui {
@@ -461,62 +668,19 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame("NX2 Monitor", APP_VERSION);
         auto* drawer = new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
-            const Stats& s = g_stats;
-            const tsl::Color head = tsl::headerTextColor;
-            const tsl::Color text = tsl::defaultTextColor;
-            const tsl::Color dim = tsl::unfocusedColor;
-            const s32 lx = x + 20, vx = x + 190;
-            s32 cy = y + 30;
-            auto section = [&](const char* name) {
-                cy += 10;
-                r->drawString(name, false, lx, cy, 20, head);
-                cy += 32;
-            };
-            auto row = [&](const char* label, const std::string& value, tsl::Color c) {
-                r->drawString(label, false, lx, cy, 18, dim);
-                r->drawString(value, false, vx, cy, 18, c);
-                cy += 28;
-            };
-            const std::string na = "-";
+            Painter p{r, x, w, y + 26};
+            if (g_cfg.page == 0) drawPageMonitor(p);
+            else drawPageDetails(p);
 
-            section("System");
-            row("Modus", s.docked ? "TV" : "Handheld", text);
-            row("Titel", s.titleId.empty() || s.titleId == ult::NULL_STR ? "kein Spiel" : s.titleId, text);
-
-            section("Bildrate");
-            row("FPS", fpsText(s), fpsColor(s));
-            if (s.fps == Stats::Fps::Ok && s.fpsValue > 0.f)
-                row("Frametime", fmt("%.1f ms (max %.1f)", s.frameMs, s.frameMaxMs), text);
-
-            section("Takt");
-            row("CPU", s.clocks && s.cpuMHz ? fmt("%u MHz", s.cpuMHz) : na, text);
-            row("GPU", s.clocks && s.gpuMHz ? fmt("%u MHz", s.gpuMHz) : na, text);
-            row("RAM", s.clocks && s.emcMHz ? fmt("%u MHz", s.emcMHz) : na, text);
-
-            // The kernel reports a core's idle time only to a thread on that core, and ovll
-            // may run on no core but the system's: then there is nothing to show.
-            if (g_coreCount > 0) {
-                section("CPU-Last");
-                for (int i = 0; i < g_coreCount; ++i) {
-                    const int p = g_cores[i].loadPermille.load(std::memory_order_relaxed);
-                    char label[16];
-                    std::snprintf(label, sizeof(label), "Kern %d", g_cores[i].core);
-                    row(label, p < 0 ? na : fmt("%d.%d %%", p / 10, p % 10), p < 0 ? text : loadColor(p));
-                }
-            }
-
-            section("Temperatur");
-            row("SoC", s.soc ? fmt("%.1f °C", s.socC) : na, s.soc ? tempColor(s.socC) : text);
-            row("Platine", s.pcb ? fmt("%.1f °C", s.pcbC) : na, s.pcb ? tempColor(s.pcbC) : text);
-            row("Lüfter", s.fan ? fmt("%.0f %%", s.fanLevel * 100.f) : na, text);
-
-            section("Akku");
-            row("Akku", s.battery ? fmt("%u %%%s", s.batteryPct, s.charging ? " (lädt)" : "") : na, text);
-
-            cy += 20;
-            r->drawString("Y: Mini-Modus (bleibt im Spiel sichtbar)", false, lx, cy, 16, dim);
-            (void)w;
-            (void)h;
+            // page dots and the keys, at the bottom of the content
+            const s32 by = y + h - 14;
+            const s32 cx = x + w / 2;
+            for (int i = 0; i < 2; i++)
+                r->drawCircle(cx - 8 + i * 16, by - 26, 4, true, i == g_cfg.page ? cWhite : cFaint);
+            const std::string hint = g_cfg.page == 0 ? "Rechts: Details   Y: Mini   X: oben/unten"
+                                                     : "Links: Monitor   Y: Mini   X: oben/unten";
+            const s32 tw = r->getTextDimensions(hint, false, 14).first;
+            r->drawString(hint, false, cx - tw / 2, by, 14, cFaint);
         });
         frame->setContent(drawer);
         return frame;
@@ -525,7 +689,7 @@ public:
     void update() override {
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
-            refresh();
+            refresh(false);
             m_next = now + armGetSystemTickFreq() / 2;
         }
     }
@@ -538,10 +702,11 @@ private:
 
 // ---------------------------------------------------------------- Mini mode
 //
-// A small panel in the top left corner that stays on screen while the game is played:
-// libtesla's Status Monitor mode (IS_STATUS_MONITOR_DIRECTIVE, lastMode "mini") keeps it
-// shown on HOME, power and the open combo, and the input goes to the game. The open
-// combo, which handleInput then gets, goes back to the full view.
+// A small panel at the top (or bottom) of the overlay's side that stays on screen while
+// the game is played: libtesla's Status Monitor mode (IS_STATUS_MONITOR_DIRECTIVE,
+// lastMode "mini") keeps it shown on HOME, power and the open combo, and the input goes
+// to the game. The open combo, which handleInput then gets, goes back to the full view.
+// It reads once a second, and only what it shows.
 
 void setMiniMode(bool on) {
     FullMode = !on;
@@ -557,6 +722,12 @@ bool isLaunchCombo(u64 keysDown, u64 keysHeld) {
     return (keysDown & combo) == combo || ((keysHeld & combo) == combo && (keysDown & combo) != 0);
 }
 
+// One line of the mini panel: label/value pairs in their colours
+struct Seg {
+    std::string text;
+    Color color;
+};
+
 class MiniGui : public tsl::Gui {
 public:
     MiniGui() { setMiniMode(true); }
@@ -567,31 +738,43 @@ public:
             // everything but the panel is transparent
             r->clearScreen();
             const Stats& s = g_stats;
-            const tsl::Color text = tsl::defaultTextColor;
-            const tsl::Color dim = tsl::unfocusedColor;
-            std::string l0 = s.fps == Stats::Fps::Ok
-                ? (s.fpsValue > 0.f ? fmt("FPS %.0f  %.1f ms", s.fpsValue, s.frameMs) : std::string("FPS 0"))
-                : "FPS " + fpsText(s);
-            std::string l1 = s.clocks ? fmt("CPU %u  GPU %u  RAM %u", s.cpuMHz, s.gpuMHz, s.emcMHz) : "Takt -";
-            std::string l2 = s.soc ? fmt("SoC %.0f°C", s.socC) : "SoC -";
-            if (s.pcb) l2 += fmt("  PCB %.0f°C", s.pcbC);
-            if (s.fan) l2 += fmt("  Lüfter %.0f%%", s.fanLevel * 100.f);
-            std::string l3 = s.battery ? fmt("Akku %u%%%s", s.batteryPct, s.charging ? "+" : "") : "Akku -";
-            l3 += s.docked ? "  TV" : "  Handheld";
+            std::vector<std::vector<Seg>> lines;
+            if (s.clocks)
+                lines.push_back({{"CPU ", cDim}, {fmt("%u", s.cpuMHz), cPurple}, {"  GPU ", cDim},
+                                 {fmt("%u", s.gpuMHz), cBlue}, {"  RAM ", cDim}, {fmt("%u", s.emcMHz), cCyan}});
+            std::vector<Seg> t;
+            if (s.soc) t.insert(t.end(), {{"SoC ", cDim}, {fmt("%.0f°", s.socC), tempColor(s.socC)}});
+            if (s.pcb) t.insert(t.end(), {{"  PCB ", cDim}, {fmt("%.0f°", s.pcbC), tempColor(s.pcbC)}});
+            if (s.fan) t.insert(t.end(), {{"  Lüfter ", cDim}, {fmt("%.0f%%", s.fanPct), fanColor(s.fanPct)}});
+            if (!t.empty()) lines.push_back(std::move(t));
+            std::vector<Seg> b;
+            if (s.battery)
+                b.insert(b.end(), {{"Akku ", cDim},
+                                   {fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct)}});
+            if (s.batInfo) b.insert(b.end(), {{fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)}});
+            b.push_back({s.docked ? "  TV" : "  Handheld", cDim});
+            lines.push_back(std::move(b));
 
-            const s32 x = 8, y = 8, pad = 8, lh = 22, fs = 16;
+            const s32 pad = 8, lh = 21, fs = 15;
             s32 wmax = 0;
-            for (const std::string* l : {&l0, &l1, &l2, &l3})
-                wmax = std::max(wmax, r->getTextDimensions(*l, false, fs).first);
-            r->drawRect(x, y, wmax + 2 * pad, 4 * lh + pad, tsl::Color(0x0, 0x0, 0x0, 0xB));
-            s32 cy = y + pad + fs;
-            r->drawString(l0, false, x + pad, cy, fs, fpsColor(s));
-            cy += lh;
-            r->drawString(l1, false, x + pad, cy, fs, text);
-            cy += lh;
-            r->drawString(l2, false, x + pad, cy, fs, s.soc ? tempColor(s.socC) : dim);
-            cy += lh;
-            r->drawString(l3, false, x + pad, cy, fs, text);
+            for (const auto& l : lines) {
+                s32 lw = 0;
+                for (const Seg& sg : l) lw += r->getTextDimensions(sg.text, false, fs).first;
+                wmax = std::max(wmax, lw);
+            }
+            const s32 ph = static_cast<s32>(lines.size()) * lh + pad;
+            const s32 x = 8;
+            const s32 y = g_cfg.miniBottom ? static_cast<s32>(tsl::cfg::FramebufferHeight) - ph - 8 : 8;
+            r->drawRoundedRect(x, y, wmax + 2 * pad, ph, 8, Color(0x0, 0x0, 0x0, 0xB));
+            s32 cy = y + pad + fs - 1;
+            for (const auto& l : lines) {
+                s32 cx = x + pad;
+                for (const Seg& sg : l) {
+                    r->drawString(sg.text, false, cx, cy, fs, sg.color);
+                    cx += r->getTextDimensions(sg.text, false, fs).first;
+                }
+                cy += lh;
+            }
         });
     }
 
@@ -601,8 +784,8 @@ public:
             tsl::hlp::requestForeground(false);
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
-            refresh();
-            m_next = now + armGetSystemTickFreq() / 2;
+            refresh(true);
+            m_next = now + armGetSystemTickFreq();
         }
     }
 
@@ -624,6 +807,21 @@ bool MonitorGui::handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogS
         tsl::changeTo<MiniGui>();
         return true;
     }
+    if (keysDown & KEY_X) {
+        g_cfg.miniBottom = !g_cfg.miniBottom;
+        saveSettings();
+        return true;
+    }
+    if (keysDown & KEY_DRIGHT && g_cfg.page != 1) {
+        g_cfg.page = 1;
+        saveSettings();
+        return true;
+    }
+    if (keysDown & KEY_DLEFT && g_cfg.page != 0) {
+        g_cfg.page = 0;
+        saveSettings();
+        return true;
+    }
     return false;
 }
 
@@ -631,9 +829,8 @@ class MonitorOverlay : public tsl::Overlay {
 public:
     void initServices() override {
         logLine("---- nx2-monitor " APP_VERSION " start");
-        startCoreSamplers();
-        logLine("cores: %d sampler(s)", g_coreCount);
-        refresh();
+        loadSettings();
+        refresh(false);
         logLine("first refresh done");
     }
     void exitServices() override { closeServices(); }
