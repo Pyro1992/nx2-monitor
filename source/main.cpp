@@ -622,7 +622,8 @@ struct Stats {
     bool charging = false;
     bool batInfo = false;
     float batC = 0.f, batV = 0.f, batHealth = 0.f;
-    PsmChargerType charger = PsmChargerType_Unconnected;
+    PsmChargerType charger = PsmChargerType_Unconnected;       // from the charge info fields
+    PsmChargerType chargerType = PsmChargerType_Unconnected;   // from GetChargerType
     float chgV = 0.f, chgA = 0.f;
     // network
     bool net = false;
@@ -743,6 +744,10 @@ void readBattery(Stats& s) {
     s.battery = ult::powerGetDetails(&s.batteryPct, &s.charging);
     if (s.batteryPct > 100) s.batteryPct = 100;
     if (!g_psm.open("psm", [] { return psmInitialize(); })) return;
+    // The charger: GetChargerType is what Ultrahand's "charging" is based on. The type in the
+    // charge info fields said "Unconnected" on Switch 2 while a charger was in.
+    PsmChargerType ct = PsmChargerType_Unconnected;
+    if (R_SUCCEEDED(psmGetChargerType(&ct))) s.chargerType = ct;
     PsmBatteryChargeInfoFields f{};
     if (R_FAILED(psmGetBatteryChargeInfoFields(&f))) return;
     // plausible values only: the layout could differ on a newer system
@@ -756,6 +761,15 @@ void readBattery(Stats& s) {
     s.charger = f.charger_type;
     s.chgV = f.charger_input_voltage_limit / 1000.f;
     s.chgA = f.charger_input_current_limit / 1000.f;
+    // logged when the charger changes, to see what Switch 2 gives
+    static int lastLogged = -1;
+    const int key = static_cast<int>(s.chargerType) * 16 + static_cast<int>(f.charger_type);
+    if (key != lastLogged) {
+        lastLogged = key;
+        logLine("charger: type %d, fields type %d, in %u mV / %u mA, power role %u",
+                static_cast<int>(s.chargerType), static_cast<int>(f.charger_type), f.charger_input_voltage_limit,
+                f.charger_input_current_limit, static_cast<unsigned>(f.usb_power_role));
+    }
 }
 
 void readNetwork(Stats& s) {
@@ -1008,7 +1022,10 @@ void drawPageDetails(Painter& p) {
     if (s.batInfo) {
         p.row("Spannung", fmt("%.2f V", s.batV), cWhite);
         p.row("Zustand", fmt("%.1f %%", s.batHealth), s.batHealth >= 80.f ? cGreen : s.batHealth >= 60.f ? cYellow : cRed);
+        // the fields' type, else GetChargerType's (the fields said "Unconnected" with a charger in)
         const char* ch = chargerName(s.charger);
+        if (!ch) ch = chargerName(s.chargerType);
+        if (!ch && s.charging) ch = "angeschlossen";
         if (ch && s.chgV > 0.f && s.chgA > 0.f)
             p.row("Laden", fmt("%s %.0f V / %.1f A (%.0f W)", ch, s.chgV, s.chgA, s.chgV * s.chgA), cWhite);
         else
@@ -1219,7 +1236,8 @@ void drawPageSky(Painter& p) {
     tri(kTop, top);
     tri(kBot, bot);
 
-    p.section("Strom", cGreen, v.power[1] < 0 ? "Akku entlädt" : "lädt");
+    // (the sign of the power says little: on a weak charger the battery can still lose charge)
+    p.section("Strom", cGreen, g_stats.charging ? "Netzteil an" : "Akku");
     p.row("Jetzt", fmt("%.2f W", std::abs(v.power[0]) / 1000.f), cWhite);
     p.row("Schnitt", fmt("%.2f W", std::abs(v.power[1]) / 1000.f), cWhite);
     p.row("Akku", fmt("%u %%   %u mV   %.1f°", v.partLoad[4] / 1000u, v.voltages[6], v.temps[3] / 1000.f), cWhite);
