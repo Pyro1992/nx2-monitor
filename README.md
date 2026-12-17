@@ -11,6 +11,19 @@
 
 Made by Pyro1992 together with Claude (Anthropic).
 
+![The four pages: Monitor, Details, Sky-OC, Anzeige](docs/pages.png)
+
+![The bar (Leiste oben)](docs/bar.png)
+
+> **Not everything here is public yet.** Two parts come from builds that are **not
+> released**:
+> - **FPS** needs `subsdk_fps` from an unreleased kaiHEN developer build (see [FPS](#fps-needs-a-kaihen-attach-module-that-is-not-public-yet)).
+> - **The Sky-OC page and every value marked `(Sky OC)`** (CPU / GPU load, power draw, skin /
+>   CPU / GPU / RAM temperature, voltages, display Hz) need Sky OC's `sky-clk` kaiHEN plugin
+>   for Switch 2, which is **not released yet** either.
+>
+> Without them the overlay works; those values simply stay empty.
+
 > **Update to 0.8.0 if you use 0.7.x:** 0.7.0 and 0.7.1 keep a handle to the game's
 > process while the overlay is hidden. Closing that game and starting it again (or
 > starting hbmenu) then freezes the console. 0.8.0 releases it when the overlay hides.
@@ -27,7 +40,7 @@ Made by Pyro1992 together with Claude (Anthropic).
   health and charger (V / A / W); Wi-Fi name and strength or LAN, IP address, FTP address
   (ftpsrv, sys-ftpd or sphaira's server); firmware, kaiHEN and overlay version.
 - **Sky-OC:** the values of [Sky OC](https://github.com/Horizon-OC/Sky-OC)'s `sky-clk`
-  plugin, if it is installed: real clocks and voltages of CPU / GPU / RAM, CPU and GPU load,
+  plugin (its Switch 2 / kaiHEN build is not released yet), if it is installed: real clocks and voltages of CPU / GPU / RAM, CPU and GPU load,
   SoC / PCB / skin / CPU / GPU / RAM temperature, power draw (now and average), battery,
   SoC voltage, display refresh rate.
 - **Anzeige:** pick what the mini panel and the bar show (21 values; up / down picks a
@@ -127,6 +140,22 @@ $DEVKITPRO/devkitA64/bin/aarch64-none-elf-objdump -d nx2-monitor.elf | grep -oE 
 ```
 
 (`svcUnknown80` from libnx shows up but is never called.)
+
+## Debug screenshot
+
+The system's screenshot leaves the overlay out on Switch 2 (Ultrahand takes it off the screen
+for the capture, which fails with it on). Press **R3** (right stick) while the overlay is open,
+in any mode, to save its own picture as a BMP in `sdmc:/config/nx2-monitor/shots/`. The
+pictures above are made this way.
+
+## Thanks
+
+- **[ppkantorski](https://github.com/ppkantorski)** for Ultrahand and libultrahand on
+  Switch 2, the developer build with the frame-counting attach module, and a lot of help
+  along the way.
+- The **[kaiHEN](https://github.com/ouncebrew/kaihen)** developers for kaiHEN and libkaihen.
+- The **[Sky OC](https://github.com/Horizon-OC/Sky-OC)** team for sky-clk and its plugin
+  protocol.
 
 ## License
 
