@@ -15,7 +15,8 @@ Made by Pyro1992 together with Claude (Anthropic).
 
 **Full view**, two pages (D-pad left / right):
 
-- **Monitor:** running game (name and version from its control data, title ID, build ID);
+- **Monitor:** running game (name and version from its control data, frame rate and frame
+  time, title ID, build ID);
   CPU / GPU / RAM clocks, SoC and PCB temperature, battery temperature, fan speed and
   battery charge, each with a bar and the peak since the game started; TV or handheld.
 - **Details:** play time (this session, total, number of launches); battery voltage,
@@ -25,19 +26,43 @@ Made by Pyro1992 together with Claude (Anthropic).
 **Mini mode** (**Y**), stays on screen while you play, input goes to the game.
 **X** picks where it goes:
 
-- **oben / unten:** a small panel at the top or bottom.
+- **oben / unten:** a small panel at the top or bottom (FPS in its first line).
 - **Leiste oben:** one line across the top edge of the screen (like Status Monitor's
-  micro mode): time, play time, CPU / GPU / RAM, temperatures, fan, battery, TV/handheld.
+  micro mode): time, FPS, play time, CPU / GPU / RAM, temperatures, fan, battery.
   For this the overlay restarts itself with a 1280x30 frame.
 
 The Ultrahand open combo goes back from the mini mode to the full view. Settings are kept
 in `sdmc:/config/nx2-monitor/config.ini`. The UI is in German.
 
+### FPS (needs a kaiHEN attach module that is not public yet)
+
+The frame rate is counted **inside the game** by kaiHEN's attach module, in a build with
+frame counting (`subsdk_fps`). The overlay only reads the counter (a block `HKFPS001` in
+the game's memory) through RO's `ro:dmnt`. Colours follow the game's target: 30 in a
+30 fps game is green, drops turn yellow or red.
+
+> **Not public yet:** `subsdk_fps` comes from an **unreleased kaiHEN developer build**.
+> It is neither in a kaiHEN release nor in the kaiHEN / Ultrahand repositories. Without it
+> the overlay works as before and the FPS row says `subsdk_fps fehlt (attach = 1?)`.
+
+With such a build:
+
+1. `sdmc:/kaihen/bin/attach/subsdk` = the frame-counting module (`subsdk_fps` renamed).
+2. `sdmc:/kaihen/config/kaihen.ini`:
+   ```ini
+   [modules]
+   attach = 1
+   ```
+   A game that crashes with the attach module can be left out with its own section,
+   for example `[game.0400f2c0115b6000]` + `attach = 0` (Zelda: Tears of the Kingdom).
+3. Restart kaiHEN (the ini is read at its start), then start the game.
+
+The `fpsmod/` folder is an older attempt at counting frames from the overlay side. It is
+**research only, not built and not needed**: some stages of it hang the console.
+
 ### What it can't show (yet)
 
-- **FPS and game resolution:** need code inside the game (like SaltyNX on Switch 1). The
-  `fpsmod/` folder holds an attempt at that. It is **research only, not built and not
-  needed**: some stages of it hang the console.
+- **Game resolution:** needs code inside the game.
 - **CPU / GPU load in %:** nx-ovlloader runs the overlay on a single core, so the usual
   per-core idle sampling does not work.
 - **RAM usage:** `svcGetSystemInfo` is not allowed in nx-ovlloader's process under kaiHEN
@@ -57,6 +82,10 @@ The overlay writes a short log to `sdmc:/kaihen/nx2-monitor.log` (services it op
 nothing while it runs.
 
 ## Build
+
+> The overlay itself builds with public parts only (the `kaihen.h` calls it uses are in the
+> released libkaihen package). Ultrahand for Switch 2 (`nx2-develop`) has no release yet,
+> and the FPS module above is not public.
 
 You need:
 
