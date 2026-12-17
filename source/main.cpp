@@ -7,6 +7,10 @@
 // Mini mode (Y): a small panel that stays on screen in the game. X picks where: top, bottom,
 // or a bar of one line across the top edge (the overlay restarts itself with a 1280x30 frame).
 //
+// Frame rate: kaiHEN's attach module built with frame counting (sdmc:/kaihen/bin/attach/subsdk =
+// the dev build's subsdk_fps, "[modules] attach = 1") keeps a block "HKFPS001" in the game's
+// memory; the overlay finds it through RO's ro:dmnt and reads it (from NX2 FPS 0.1.1).
+//
 // Every value is read best-effort: a service the overlay cannot reach shows "-" and is not
 // asked again. Services stay open while the overlay runs; what belongs to a game (name,
 // build ID, play statistics) is read once per game start.
@@ -21,10 +25,12 @@
 #include <ultra.hpp>
 #include <tesla.hpp>
 #include <exception_wrap.hpp>
+#include <kaihen.h>
 
 #include "inflate.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -283,6 +289,222 @@ void updateGame() {
     g_peak = Peaks{};
 }
 
+// ---------------------------------------------------------------- frame rate
+//
+// Block layout (read from subsdk_fps, 16.12.2026; offsets from the magic):
+//   0x00 u64 magic "HKFPS001"       0x08 u32 version (2)
+//   0x0c u32 flags (bit 2: presents seen)
+//   0x10 u32 sequence: odd while the module writes
+//   0x1c u32 frames in the last window (>= 1 s) = frames per second
+//   0x20 u64 frames presented          0x28 u64 tick of the last present
+//   0x30 u32[10] last frame times in ticks, ring; 0x58 u32 next ring slot
+// The game's memory is read through RO, never with debug syscalls (not in the loader's policy).
+
+constexpr char kFpsMagic[8] = {'H', 'K', 'F', 'P', 'S', '0', '0', '1'};
+constexpr u32 kFpsPresenting = 1u << 2;
+constexpr int kFpsRing = 10;
+
+struct FpsBlock {
+    char magic[8];
+    u32 version;
+    u32 flags;
+    u32 seq;
+    u32 unk14;
+    u32 unk18;
+    u32 fps;
+    u64 frames;
+    u64 lastTick;
+    u32 frameTicks[kFpsRing];
+    u32 ringNext;
+};
+static_assert(sizeof(FpsBlock) == 0x60);
+
+enum class FpsState { NoGame, NoAccess, NoModule, Waiting, Paused, Ok };
+
+struct Fps {
+    FpsState state = FpsState::NoGame;
+    u32 fps = 0;
+    float frameMs = 0.f;
+} g_fps;
+
+struct FpsReader {
+    Service ro{};
+    bool roOpen = false;
+    u64 pid = 0;
+    Handle proc = INVALID_HANDLE;
+    u64 block = 0;
+    u64 retryAt = 0;
+    FpsState lastFail = FpsState::NoGame;
+    u64 lastFrames = 0, lastFramesTick = 0;
+    bool logged = false;
+} g_fr;
+
+void fpsDropProcess() {
+    if (g_fr.proc != INVALID_HANDLE) svcCloseHandle(g_fr.proc);
+    g_fr.proc = INVALID_HANDLE;
+    g_fr.block = 0;
+    g_fr.pid = 0;
+    g_fr.lastFrames = g_fr.lastFramesTick = 0;
+    g_fr.logged = false;
+}
+
+void fpsClose() {
+    fpsDropProcess();
+    if (g_fr.roOpen) serviceClose(&g_fr.ro);
+    g_fr.roOpen = false;
+}
+
+// The block sits near the start of the module's read-write data (0x100 in subsdk_fps): the
+// first bytes of every read-write code region are looked at (heap, alias and stack skipped).
+u64 fpsFindBlock(Handle proc) {
+    struct { u64 start, end; } skip[3] = {};
+    const u32 kinds[3][2] = {{InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
+                             {InfoType_AliasRegionAddress, InfoType_AliasRegionSize},
+                             {InfoType_StackRegionAddress, InfoType_StackRegionSize}};
+    for (int i = 0; i < 3; i++) {
+        u64 a = 0, sz = 0;
+        if (R_SUCCEEDED(svcGetInfo(&a, kinds[i][0], proc, 0)) && R_SUCCEEDED(svcGetInfo(&sz, kinds[i][1], proc, 0)))
+            skip[i] = {a, a + sz};
+    }
+    static u8 buf[0x400];
+    u64 addr = 0;
+    int regions = 0, mutableRegions = 0;
+    for (int guard = 0; guard < 4096; guard++) {
+        bool jumped = false;
+        for (const auto& r : skip)
+            if (r.end > r.start && addr >= r.start && addr < r.end) {
+                addr = r.end;
+                jumped = true;
+            }
+        if (jumped && addr == 0) break;
+        MemoryInfo mi{};
+        if (R_FAILED(kaihenQueryApplicationMemory(&g_fr.ro, proc, addr, &mi))) break;
+        regions++;
+        if (mi.type == MemType_CodeMutable && (mi.perm & Perm_R) && mi.size >= sizeof(FpsBlock)) {
+            mutableRegions++;
+            const size_t n = mi.size < sizeof(buf) ? mi.size : sizeof(buf);
+            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fr.ro, proc, mi.addr, buf, n))) {
+                for (size_t off = 0; off + sizeof(FpsBlock) <= n; off += 8)
+                    if (std::memcmp(buf + off, kFpsMagic, sizeof(kFpsMagic)) == 0) {
+                        logLine("fps: block at 0x%lx (+0x%lx), %d regions", mi.addr + off, off, regions);
+                        return mi.addr + off;
+                    }
+            }
+        }
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr || next == 0) break;
+        addr = next;
+    }
+    if (!g_fr.logged) {
+        logLine("fps: no block: %d regions, %d read-write code", regions, mutableRegions);
+        g_fr.logged = true;
+    }
+    return 0;
+}
+
+bool fpsReadBlock(FpsBlock& b) {
+    for (int tries = 0; tries < 4; tries++) {
+        if (R_FAILED(kaihenReadApplicationMemory(&g_fr.ro, g_fr.proc, g_fr.block, &b, sizeof(b)))) return false;
+        if (std::memcmp(b.magic, kFpsMagic, sizeof(kFpsMagic)) != 0) return false;
+        if (b.seq & 1) continue;   // the module is writing
+        u32 seq2 = 0;
+        if (R_FAILED(kaihenReadApplicationMemory(&g_fr.ro, g_fr.proc, g_fr.block + offsetof(FpsBlock, seq), &seq2,
+                                                 sizeof(seq2))))
+            return false;
+        if (seq2 == b.seq) return true;
+    }
+    return true;   // a busy game: take the last read
+}
+
+void readFps() {
+    Fps& s = g_fps;
+    const u64 now = armGetSystemTick();
+    const u64 freq = armGetSystemTickFreq();
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) {
+        if (g_fr.pid) fpsDropProcess();
+        s.state = FpsState::NoGame;
+        return;
+    }
+    if (pid != g_fr.pid) {
+        fpsDropProcess();
+        g_fr.pid = pid;
+        g_fr.retryAt = 0;
+    }
+    if (g_fr.block == 0) {
+        // the search walks the game's memory map: at most every 3 s
+        if (now < g_fr.retryAt) {
+            s.state = g_fr.lastFail;
+            return;
+        }
+        g_fr.retryAt = now + 3 * freq;
+        if (!g_fr.roOpen) {
+            const Result rc = kaihenOpenProcessMemoryService(&g_fr.ro);
+            if (R_FAILED(rc)) {
+                if (!g_fr.logged) logLine("fps: ro:dmnt open: rc=0x%x", rc);
+                g_fr.logged = true;
+                s.state = g_fr.lastFail = FpsState::NoAccess;
+                return;
+            }
+            g_fr.roOpen = true;
+        }
+        Result prc = 0;
+        if (g_fr.proc == INVALID_HANDLE && R_FAILED(prc = kaihenGetApplicationProcess(&g_fr.ro, pid, &g_fr.proc))) {
+            g_fr.proc = INVALID_HANDLE;
+            if (!g_fr.logged) logLine("fps: process %lu: rc=0x%x", pid, prc);
+            g_fr.logged = true;
+            s.state = g_fr.lastFail = FpsState::NoAccess;
+            return;
+        }
+        g_fr.block = fpsFindBlock(g_fr.proc);
+        if (g_fr.block == 0) {
+            s.state = g_fr.lastFail = FpsState::NoModule;
+            return;
+        }
+    }
+    FpsBlock b{};
+    if (!fpsReadBlock(b)) {
+        fpsDropProcess();
+        g_fr.pid = pid;
+        s.state = FpsState::NoModule;
+        return;
+    }
+    if (!(b.flags & kFpsPresenting) || b.frames == 0) {
+        s.state = FpsState::Waiting;
+        return;
+    }
+    if (b.frames != g_fr.lastFrames) {
+        g_fr.lastFrames = b.frames;
+        g_fr.lastFramesTick = now;
+    }
+    // no new frame for a second: paused, loading or on HOME
+    if (g_fr.lastFramesTick && now - g_fr.lastFramesTick > freq) {
+        s.state = FpsState::Paused;
+        return;
+    }
+    s.state = FpsState::Ok;
+    s.fps = b.fps;
+    u64 sum = 0;
+    int n = 0;
+    for (int i = 0; i < kFpsRing; i++)
+        if (b.frameTicks[i]) {
+            sum += b.frameTicks[i];
+            n++;
+        }
+    s.frameMs = n ? static_cast<float>(sum) / n * 1000.f / static_cast<float>(freq) : 0.f;
+}
+
+/// What the frame-rate row says when there is no number
+const char* fpsWhy(FpsState st) {
+    switch (st) {
+        case FpsState::Paused: return "Pause";
+        case FpsState::Waiting: return "wartet auf Bild";
+        case FpsState::NoModule: return "subsdk_fps fehlt (attach = 1?)";
+        case FpsState::NoAccess: return "kein Zugriff";
+        default: return "-";
+    }
+}
+
 // ---------------------------------------------------------------- the other values
 
 struct Stats {
@@ -465,6 +687,7 @@ void refresh(bool mini) {
     s.soc = R_SUCCEEDED(ult::ReadSocTemperature(&s.socC, false));
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
+    readFps();
     // the rest changes slowly: every 2 s
     const u64 t = nowS();
     if (lastSlow == 0 || t - lastSlow >= 2) {
@@ -528,6 +751,13 @@ Color batteryColor(u32 pct) {
     if (pct <= 15) return cRed;
     if (pct <= 30) return cYellow;
     return cGreen;
+}
+// Against the game's own target (30 or 60): holding it is green, a drop yellow, a big drop red
+Color fpsColor(u32 fps) {
+    const float target = fps > 40 ? 60.f : 30.f;
+    if (fps >= target * 0.93f) return cGreen;
+    if (fps >= target * 0.8f) return cYellow;
+    return cRed;
 }
 Color fanColor(float pct) {
     if (pct >= 80.f) return cOrange;
@@ -609,6 +839,12 @@ void drawPageMonitor(Painter& p) {
         const std::string name = g.name.empty() ? "unbekannt" : g.name;
         p.r->drawString(truncate(p.r, name, p.w - 44, 20), false, p.lx(), p.cy, 20, cWhite);
         p.cy += 28;
+        const Fps& f = g_fps;
+        if (f.state == FpsState::Ok)
+            p.row("FPS", f.frameMs > 0.f ? fmt("%u   %.1f ms", f.fps, f.frameMs) : fmt("%u", f.fps), fpsColor(f.fps),
+                  f.fps / 60.f, fpsColor(f.fps));
+        else
+            p.row("FPS", fpsWhy(f.state), cDim);
         p.row("Title-ID", g.titleId, cCyan);
         p.row("Build-ID", g.buildId.empty() ? na : g.buildId, cCyan);
     } else {
@@ -776,6 +1012,11 @@ public:
             r->clearScreen();
             const Stats& s = g_stats;
             std::vector<std::vector<Seg>> lines;
+            if (g_fps.state == FpsState::Ok)
+                lines.push_back({{"FPS ", cDim}, {fmt("%u", g_fps.fps), fpsColor(g_fps.fps)},
+                                 {g_fps.frameMs > 0.f ? fmt("  %.1f ms", g_fps.frameMs) : std::string(), cDim}});
+            else if (g_fps.state == FpsState::Paused)
+                lines.push_back({{"FPS ", cDim}, {"Pause", cDim}});
             if (s.clocks)
                 lines.push_back({{"CPU ", cDim}, {fmt("%u", s.cpuMHz), cPurple}, {"  GPU ", cDim},
                                  {fmt("%u", s.gpuMHz), cBlue}, {"  RAM ", cDim}, {fmt("%u", s.emcMHz), cCyan}});
@@ -871,6 +1112,10 @@ public:
                 struct tm tmNow;
                 if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0)
                     l.push_back({buf, cWhite});
+            }
+            if (g_fps.state == FpsState::Ok) {   // frame rate next to the time
+                sep();
+                l.insert(l.end(), {{"FPS ", cDim}, {fmt("%u", g_fps.fps), fpsColor(g_fps.fps)}});
             }
             {   // play time of the running game
                 const Game& g = g_game;
@@ -970,7 +1215,10 @@ public:
         refresh(false);
         logLine("first refresh done");
     }
-    void exitServices() override { closeServices(); }
+    void exitServices() override {
+        fpsClose();
+        closeServices();
+    }
     std::unique_ptr<tsl::Gui> loadInitialGui() override {
         if (g_barMode) return initially<BarGui>();
         return initially<MonitorGui>();
