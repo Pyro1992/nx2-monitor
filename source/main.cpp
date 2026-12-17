@@ -91,6 +91,7 @@ struct Settings {
     int miniPos = kMiniTop;    // where the mini panel goes (MiniPos)
     int page = 0;              // full view page
     u32 miniItems = kMiniDefault, barItems = kBarDefault;
+    bool onlyGame = true;      // mini panel and bar: only while a game is in front (off on HOME / no game)
 } g_cfg;
 
 // Bar mode: started with this argument, the overlay's frame is one line across the screen
@@ -110,6 +111,7 @@ void loadSettings() {
         else if (std::sscanf(line, "page=%d", &v) == 1) g_cfg.page = (v >= 0 && v < kPages) ? v : 0;
         else if (std::sscanf(line, "mini_items=%x", &u) == 1) g_cfg.miniItems = u;
         else if (std::sscanf(line, "bar_items=%x", &u) == 1) g_cfg.barItems = u;
+        else if (std::sscanf(line, "only_game=%d", &v) == 1) g_cfg.onlyGame = v != 0;
     }
     std::fclose(f);
 }
@@ -119,8 +121,8 @@ void saveSettings() {
     mkdir(kConfigDir, 0777);
     FILE* f = std::fopen(kConfigPath, "w");
     if (!f) return;
-    std::fprintf(f, "mini_pos=%d\npage=%d\nmini_items=%x\nbar_items=%x\n", g_cfg.miniPos, g_cfg.page, g_cfg.miniItems,
-                 g_cfg.barItems);
+    std::fprintf(f, "mini_pos=%d\npage=%d\nmini_items=%x\nbar_items=%x\nonly_game=%d\n", g_cfg.miniPos, g_cfg.page,
+                 g_cfg.miniItems, g_cfg.barItems, g_cfg.onlyGame ? 1 : 0);
     std::fclose(f);
 }
 
@@ -496,7 +498,11 @@ void readFps() {
     }
     // no new frame for a second: paused, loading or on HOME
     if (g_fr.lastFramesTick && now - g_fr.lastFramesTick > freq) {
-        s.state = FpsState::Paused;
+        // (a suspended game is not held: the handle is let go and the block found again)
+        fpsDropProcess();
+        g_fr.pid = pid;
+        g_fr.retryAt = now + 3 * freq;
+        s.state = g_fr.lastFail = FpsState::Paused;
         return;
     }
     s.state = FpsState::Ok;
@@ -1264,6 +1270,16 @@ void drawPageSelect(Painter& p) {
         }
         p.cy += rh;
     }
+    // the last row: one switch for both
+    p.cy += 6;
+    const bool sel = g_selRow == kItCount;
+    if (sel) p.r->drawRoundedRect(p.lx() - 6, p.cy - 15, p.w - 32, rh, 5, Color(0x3, 0x5, 0x8, 0xC));
+    p.r->drawString("Nur im Spiel (aus bei HOME / ohne Spiel)", false, p.lx(), p.cy, 15, cWhite);
+    const s32 bx = colBar;
+    if (sel) p.r->drawRoundedRect(bx - 4, p.cy - 15, 26, rh, 5, cBlue);
+    p.r->drawRoundedRect(bx, p.cy - 11, 18, 12, 6, g_cfg.onlyGame ? cGreen : cTrack);
+    p.r->drawCircle(g_cfg.onlyGame ? bx + 12 : bx + 6, p.cy - 5, 5, true, cWhite);
+    p.cy += rh;
 }
 
 // ---------------------------------------------------------------- debug screenshot
@@ -1340,6 +1356,45 @@ void takeShot(tsl::gfx::Renderer* r) {
     logLine("shot: %s", path);
 }
 
+// ---------------------------------------------------------------- game in front
+//
+// The mini panel and the bar can stay off while no game is in front (setting only_game):
+// with no game running, and with the game on HOME. What is in front is known to the vi2
+// backend in this process (HOME presses, launches, the play-event log); it writes every
+// change to /config/ultrahand/cache/ounce_front.bin at once, which is read here every 250 ms.
+// While off, nothing is read and the game's process is not held (minimizing ACNH with the
+// bar on froze the console, 2026-12-17).
+
+/// 1 a game in front, 0 a game on HOME, -1 no game
+int gameFront() {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) return -1;
+    struct { u64 magic, pid; s64 sec; s32 front, pad; } ff{};
+    FILE* f = std::fopen("sdmc:/config/ultrahand/cache/ounce_front.bin", "rb");
+    if (!f) return 1;
+    const bool ok = std::fread(&ff, sizeof(ff), 1, f) == 1;
+    std::fclose(f);
+    if (!ok || ff.magic != 0x544E4F5246534F55ull || ff.pid != pid) return 1;
+    return ff.front == 0 ? 0 : 1;
+}
+
+/// Whether the mini panel / bar shows now; checked every 250 ms. Going off lets go of the game.
+bool g_panelOff = false;
+bool panelOffNow() {
+    static u64 s_next = 0;
+    const u64 now = armGetSystemTick();
+    if (now < s_next) return g_panelOff;
+    s_next = now + armGetSystemTickFreq() / 4;
+    const bool off = g_cfg.onlyGame && gameFront() != 1;
+    if (off && !g_panelOff) {
+        logLine("panel off: no game in front, game process released");
+        fpsDropProcess();
+        skyClose();
+    }
+    g_panelOff = off;
+    return off;
+}
+
 // ---------------------------------------------------------------- Mini mode
 //
 // A small panel at the top (or bottom) of the overlay's side that stays on screen while
@@ -1371,6 +1426,7 @@ public:
             // No frame draws a background here, so the full view's last frame would stay:
             // everything but the panel is transparent
             r->clearScreen();
+            if (g_panelOff) return;
             std::vector<std::vector<Seg>> lines;
             for (int ln = 0; ln < kMiniLines; ln++) {
                 std::vector<Seg> l;
@@ -1413,6 +1469,10 @@ public:
         // A showing claims the input again (Tesla's show): give it back to the game
         if (ult::currentForeground.load(std::memory_order_acquire))
             tsl::hlp::requestForeground(false);
+        if (panelOffNow()) {
+            m_next = 0;   // read at once when it shows again
+            return;
+        }
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
             refresh(true);
@@ -1458,6 +1518,10 @@ public:
     tsl::elm::Element* createUI() override {
         return new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
             r->clearScreen();
+            if (g_panelOff) {
+                if (g_shotReq) g_shotReq = false;
+                return;
+            }
             std::vector<Seg> l;
             for (int it = 0; it < kItCount; it++) {
                 if (!(g_cfg.barItems & (1u << it))) continue;
@@ -1490,6 +1554,10 @@ public:
     void update() override {
         if (ult::currentForeground.load(std::memory_order_acquire))
             tsl::hlp::requestForeground(false);
+        if (panelOffNow()) {
+            m_next = 0;   // read at once when it shows again
+            return;
+        }
         const u64 now = armGetSystemTick();
         if (m_next == 0 || now >= m_next) {
             refresh(true);
@@ -1529,11 +1597,11 @@ bool MonitorGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, H
     }
     if (g_cfg.page == 3) {   // the page "Anzeige"
         if (keysDown & KEY_DUP) {
-            g_selRow = (g_selRow + kItCount - 1) % kItCount;
+            g_selRow = (g_selRow + kItCount) % (kItCount + 1);
             return true;
         }
         if (keysDown & KEY_DDOWN) {
-            g_selRow = (g_selRow + 1) % kItCount;
+            g_selRow = (g_selRow + 1) % (kItCount + 1);
             return true;
         }
         if (keysDown & KEY_DRIGHT) {
@@ -1546,6 +1614,11 @@ bool MonitorGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, H
                 g_cfg.page = 2;
                 saveSettings();
             }
+            return true;
+        }
+        if (keysDown & KEY_A && g_selRow == kItCount) {
+            g_cfg.onlyGame = !g_cfg.onlyGame;
+            saveSettings();
             return true;
         }
         if (keysDown & KEY_A) {
