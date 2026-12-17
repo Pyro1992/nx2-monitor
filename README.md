@@ -11,9 +11,13 @@
 
 Made by Pyro1992 together with Claude (Anthropic).
 
+> **Update to 0.8.0 if you use 0.7.x:** 0.7.0 and 0.7.1 keep a handle to the game's
+> process while the overlay is hidden. Closing that game and starting it again (or
+> starting hbmenu) then freezes the console. 0.8.0 releases it when the overlay hides.
+
 ## Features
 
-**Full view**, two pages (D-pad left / right):
+**Full view**, four pages (D-pad left / right):
 
 - **Monitor:** running game (name and version from its control data, frame rate and frame
   time, title ID, build ID);
@@ -22,14 +26,23 @@ Made by Pyro1992 together with Claude (Anthropic).
 - **Details:** play time (this session, total, number of launches); battery voltage,
   health and charger (V / A / W); Wi-Fi name and strength or LAN, IP address, FTP address
   (ftpsrv, sys-ftpd or sphaira's server); firmware, kaiHEN and overlay version.
+- **Sky-OC:** the values of [Sky OC](https://github.com/Horizon-OC/Sky-OC)'s `sky-clk`
+  plugin, if it is installed: real clocks and voltages of CPU / GPU / RAM, CPU and GPU load,
+  SoC / PCB / skin / CPU / GPU / RAM temperature, power draw (now and average), battery,
+  SoC voltage, display refresh rate.
+- **Anzeige:** pick what the mini panel and the bar show (21 values; up / down picks a
+  value, left / right the column, **A** turns it on or off). Values marked `(Sky OC)` need
+  Sky OC.
 
 **Mini mode** (**Y**), stays on screen while you play, input goes to the game.
 **X** picks where it goes:
 
-- **oben / unten:** a small panel at the top or bottom (FPS in its first line).
+- **oben / unten:** a small panel at the top or bottom.
 - **Leiste oben:** one line across the top edge of the screen (like Status Monitor's
-  micro mode): time, FPS, play time, CPU / GPU / RAM, temperatures, fan, battery.
-  For this the overlay restarts itself with a 1280x30 frame.
+  micro mode). For this the overlay restarts itself with a 1280x30 frame; a long selection
+  gets a smaller font so it still fits.
+
+Both show what the page **Anzeige** picks.
 
 The Ultrahand open combo goes back from the mini mode to the full view. Settings are kept
 in `sdmc:/config/nx2-monitor/config.ini`. The UI is in German.
@@ -63,11 +76,12 @@ The `fpsmod/` folder is an older attempt at counting frames from the overlay sid
 ### What it can't show (yet)
 
 - **Game resolution:** needs code inside the game.
-- **CPU / GPU load in %:** nx-ovlloader runs the overlay on a single core, so the usual
-  per-core idle sampling does not work.
+- **CPU / GPU load in %** (without Sky OC): nx-ovlloader runs the overlay on a single
+  core, so the usual per-core idle sampling does not work.
 - **RAM usage:** `svcGetSystemInfo` is not allowed in nx-ovlloader's process under kaiHEN
   (calling it ends the loader with every overlay).
-- **Power draw:** the Switch 1 fuel gauge (MAX17050 over i2c) does not answer on Switch 2.
+- **Power draw** (without Sky OC): the Switch 1 fuel gauge (MAX17050 over i2c) does not
+  answer on Switch 2.
 
 Every value is read best effort: what a service does not give shows `-`.
 

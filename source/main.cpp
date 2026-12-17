@@ -75,9 +75,22 @@ constexpr const char* kConfigPath = "sdmc:/config/nx2-monitor/config.ini";
 enum MiniPos { kMiniTop = 0, kMiniBottom = 1, kMiniBar = 2 };
 const char* const kMiniPosName[] = {"oben", "unten", "Leiste oben"};
 
+// The values the mini panel and the bar can show (the page "Anzeige" picks them)
+enum Item {
+    kItTime, kItPlay, kItFps, kItFrameMs, kItCpu, kItCpuLoad, kItGpu, kItGpuLoad, kItRam, kItPower,
+    kItSoc, kItPcb, kItSkin, kItCpuTemp, kItGpuTemp, kItMemTemp, kItFan, kItBat, kItBatTemp, kItLcd, kItMode, kItCount
+};
+constexpr u32 bit(Item i) { return 1u << i; }
+constexpr u32 kMiniDefault = bit(kItFps) | bit(kItFrameMs) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) | bit(kItSoc) |
+                             bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp) | bit(kItMode);
+constexpr u32 kBarDefault = bit(kItTime) | bit(kItFps) | bit(kItPlay) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) |
+                            bit(kItSoc) | bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp);
+constexpr int kPages = 4;   // Monitor, Details, Sky-OC, Anzeige
+
 struct Settings {
     int miniPos = kMiniTop;    // where the mini panel goes (MiniPos)
     int page = 0;              // full view page
+    u32 miniItems = kMiniDefault, barItems = kBarDefault;
 } g_cfg;
 
 // Bar mode: started with this argument, the overlay's frame is one line across the screen
@@ -91,9 +104,12 @@ void loadSettings() {
     char line[96];
     while (std::fgets(line, sizeof(line), f)) {
         int v = 0;
+        unsigned u = 0;
         if (std::sscanf(line, "mini_pos=%d", &v) == 1) g_cfg.miniPos = (v >= 0 && v <= 2) ? v : 0;
         else if (std::sscanf(line, "mini_bottom=%d", &v) == 1) g_cfg.miniPos = v ? kMiniBottom : kMiniTop;   // (0.4.0)
-        else if (std::sscanf(line, "page=%d", &v) == 1) g_cfg.page = (v == 1) ? 1 : 0;
+        else if (std::sscanf(line, "page=%d", &v) == 1) g_cfg.page = (v >= 0 && v < kPages) ? v : 0;
+        else if (std::sscanf(line, "mini_items=%x", &u) == 1) g_cfg.miniItems = u;
+        else if (std::sscanf(line, "bar_items=%x", &u) == 1) g_cfg.barItems = u;
     }
     std::fclose(f);
 }
@@ -103,7 +119,8 @@ void saveSettings() {
     mkdir(kConfigDir, 0777);
     FILE* f = std::fopen(kConfigPath, "w");
     if (!f) return;
-    std::fprintf(f, "mini_pos=%d\npage=%d\n", g_cfg.miniPos, g_cfg.page);
+    std::fprintf(f, "mini_pos=%d\npage=%d\nmini_items=%x\nbar_items=%x\n", g_cfg.miniPos, g_cfg.page, g_cfg.miniItems,
+                 g_cfg.barItems);
     std::fclose(f);
 }
 
@@ -505,6 +522,91 @@ const char* fpsWhy(FpsState st) {
     }
 }
 
+// ---------------------------------------------------------------- Sky OC (sky-clk plugin)
+//
+// Sky OC's kaiHEN plugin "sky-clk" serves its clock context through kaiHEN's plugin service
+// (Source/sky-clk/common/include/skyclk/kaihen_proto.h): GetCurrentContext (2) runs through a
+// staging slot, ReadBegin (0x100) then ReadChunk (0x101) 64 bytes at a time. Only the context's
+// "stable" part is used, whose layout sky-clk promises never to change.
+
+struct SkyStable {
+    u32 freqs[5];        // Hz: CPU, GPU, MEM, governor, display
+    u32 realFreqs[5];
+    u32 overrideFreqs[5];
+    s32 temps[11];       // m°C: SoC, PCB, skin, battery, PMIC, CPU, GPU, MEM, PLLX, AO, BQ24193
+    s32 power[2];        // mW: now, average
+    u32 partLoad[10];    // EMC, EMC CPU, GPU (‰), CPU max (‰), battery, fan, RAM bandwidth ...
+    u32 voltages[7];     // µV: SoC, VDD2, CPU, GPU, VDDQ, display; battery in mV
+};
+static_assert(sizeof(SkyStable) == 180);
+
+struct Sky {
+    bool ok = false;
+    SkyStable v{};
+} g_sky;
+bool g_skyOk = false;   // g_skySrv is open
+Service g_skySrv{};
+
+Result skyOpen() {
+    Service ro{}, hen{};
+    Result rc = kaihenGetRoSession(&ro);   // borrowed, not closed
+    if (R_FAILED(rc)) return rc;
+    rc = kaihenOpenHomebrewSession(&ro, &hen);
+    if (R_FAILED(rc)) return rc;
+    HenPluginName name{};
+    std::strncpy(name.name, "sky-clk", sizeof(name.name) - 1);
+    rc = henOpenPlugin(&hen, &name, &g_skySrv);
+    serviceClose(&hen);
+    return rc;
+}
+
+void skyClose();
+bool skyRead();
+
+/// Reads Sky OC's values when something on the screen needs them. The plugin session is opened
+/// for the one read and closed right after: a session kept open while the overlay was hidden
+/// came with a freeze on starting hbmenu.
+void readSky(bool want) {
+    g_sky.ok = false;
+    if (!want) return;
+    g_sky.ok = skyRead();
+    skyClose();
+}
+
+bool skyRead() {
+    static Result lastRc = 1;
+    const Result rc = skyOpen();
+    if (rc != lastRc) logLine("sky-clk: rc=0x%x", rc);   // once, and when it changes
+    lastRc = rc;
+    g_skyOk = R_SUCCEEDED(rc);
+    if (!g_skyOk) return false;
+    struct { u32 cmd, inSize; u8 in[56]; } begin{};
+    struct { u32 slot, total; } reply{};
+    begin.cmd = 2;   // GetCurrentContext
+    if (R_FAILED(serviceDispatchInOut(&g_skySrv, 0x100, begin, reply))) return false;
+    static u8 ctx[0x500];
+    if (reply.total < sizeof(SkyStable) || reply.total > sizeof(ctx)) return false;
+    // read it all, so the plugin releases the slot
+    for (u32 off = 0; off < reply.total;) {
+        const u32 len = std::min<u32>(reply.total - off, 64);
+        struct { u32 slot, offset, len; } chunk{reply.slot, off, len};
+        struct { u8 bytes[64]; } msg{};
+        if (R_FAILED(serviceDispatchInOut(&g_skySrv, 0x101, chunk, msg))) return false;
+        std::memcpy(ctx + off, msg.bytes, len);
+        off += len;
+    }
+    std::memcpy(&g_sky.v, ctx, sizeof(SkyStable));
+    return true;
+}
+
+void skyClose() {
+    if (g_skyOk) serviceClose(&g_skySrv);
+    g_skyOk = false;
+}
+
+constexpr u32 kSkyItems = (1u << kItCpuLoad) | (1u << kItGpuLoad) | (1u << kItPower) | (1u << kItSkin) |
+                          (1u << kItCpuTemp) | (1u << kItGpuTemp) | (1u << kItMemTemp) | (1u << kItLcd);
+
 // ---------------------------------------------------------------- the other values
 
 struct Stats {
@@ -688,6 +790,9 @@ void refresh(bool mini) {
     s.pcb = R_SUCCEEDED(ult::ReadPcbTemperature(&s.pcbC, false));
     readFan(s);
     readFps();
+    // full view: the pages Sky-OC and Anzeige; mini panel and bar: a chosen Sky OC value
+    const u32 chosen = g_barMode ? g_cfg.barItems : g_cfg.miniItems;
+    readSky(mini ? (chosen & kSkyItems) != 0 : g_cfg.page >= 2);
     // the rest changes slowly: every 2 s
     const u64 t = nowS();
     if (lastSlow == 0 || t - lastSlow >= 2) {
@@ -936,22 +1041,36 @@ void drawPageDetails(Painter& p) {
         p.text("FTP läuft nur, solange sphaira offen ist", cFaint, 13);
 }
 
+void drawPageSky(Painter& p);
+void drawPageSelect(Painter& p);
+int g_selRow = 0, g_selCol = 0;   // the page "Anzeige": item and column (0 Mini, 1 Leiste)
+
 class MonitorGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame("NX2 Monitor", APP_VERSION);
         auto* drawer = new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
             Painter p{r, x, w, y + 26};
-            if (g_cfg.page == 0) drawPageMonitor(p);
-            else drawPageDetails(p);
+            switch (g_cfg.page) {
+                case 0: drawPageMonitor(p); break;
+                case 1: drawPageDetails(p); break;
+                case 2: drawPageSky(p); break;
+                default: drawPageSelect(p); break;
+            }
 
             // page dots and the keys, at the bottom of the content
             const s32 by = y + h - 14;
             const s32 cx = x + w / 2;
-            for (int i = 0; i < 2; i++)
-                r->drawCircle(cx - 8 + i * 16, by - 26, 4, true, i == g_cfg.page ? cWhite : cFaint);
-            const std::string hint = std::string(g_cfg.page == 0 ? "Rechts: Details" : "Links: Monitor") +
-                                     "   Y: Mini   X: " + kMiniPosName[g_cfg.miniPos];
+            for (int i = 0; i < kPages; i++)
+                r->drawCircle(cx - (kPages - 1) * 8 + i * 16, by - 26, 4, true, i == g_cfg.page ? cWhite : cFaint);
+            static const char* const kPageName[kPages] = {"Monitor", "Details", "Sky-OC", "Anzeige"};
+            const std::string hint =
+                g_cfg.page == 3 ? std::string("A: an/aus   Links/Rechts: Spalte   Y: Mini")
+                                : std::string("Links/Rechts: ") +
+                                      (g_cfg.page > 0 ? kPageName[g_cfg.page - 1] : "") +
+                                      (g_cfg.page > 0 && g_cfg.page < kPages - 1 ? " / " : "") +
+                                      (g_cfg.page < kPages - 1 ? kPageName[g_cfg.page + 1] : "") +
+                                      "   Y: Mini   X: " + kMiniPosName[g_cfg.miniPos];
             const s32 tw = r->getTextDimensions(hint, false, 14).first;
             r->drawString(hint, false, cx - tw / 2, by, 14, cFaint);
         });
@@ -972,6 +1091,158 @@ public:
 private:
     u64 m_next = 0;
 };
+
+// ---------------------------------------------------------------- selectable values
+
+struct ItemDef {
+    const char* name;   // on the page "Anzeige"
+    int line;           // the mini panel's line
+    bool sky;           // needs Sky OC's sky-clk plugin
+};
+const ItemDef kItems[kItCount] = {
+    {"Uhrzeit", 0, false},       {"Spielzeit", 0, false},       {"FPS", 1, false},
+    {"Bildzeit (ms)", 1, false}, {"CPU-Takt", 2, false},        {"CPU-Last", 2, true},
+    {"GPU-Takt", 2, false},      {"GPU-Last", 2, true},         {"RAM-Takt", 2, false},
+    {"Verbrauch", 3, true},      {"SoC-Temp.", 4, false},       {"Platine-Temp.", 4, false},
+    {"Skin-Temp.", 4, true},     {"CPU-Temp.", 4, true},        {"GPU-Temp.", 4, true},
+    {"RAM-Temp.", 4, true},      {"Lüfter", 4, false},          {"Akku", 5, false},
+    {"Akku-Temp.", 5, false},    {"LCD Hz", 5, true},           {"TV/Handheld", 5, false},
+};
+constexpr int kMiniLines = 6;
+
+struct Seg {
+    std::string text;
+    Color color;
+};
+
+Color tempColorMilli(s32 m) { return tempColor(m / 1000.f); }
+
+/// The label and value of one item; false when it has nothing to show
+bool itemSegs(int it, std::vector<Seg>& out) {
+    const Stats& s = g_stats;
+    const Sky& k = g_sky;
+    const SkyStable& v = k.v;
+    auto add = [&](const char* label, std::string value, Color c) {
+        out.push_back({label, cDim});
+        out.push_back({std::move(value), c});
+        return true;
+    };
+    switch (it) {
+        case kItTime: {
+            char buf[16] = {};
+            struct tm tmNow;
+            if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) <= 0) return false;
+            out.push_back({buf, cWhite});
+            return true;
+        }
+        case kItPlay: {
+            const Game& g = g_game;
+            if (!g.running || !g.launchPosix || s.posix <= g.launchPosix) return false;
+            const u64 sec = s.posix - g.launchPosix;
+            return add("Spielzeit ", fmt("%lu:%02lu", sec / 3600, (sec / 60) % 60), cWhite);
+        }
+        case kItFps:
+            if (g_fps.state == FpsState::Ok) return add("FPS ", fmt("%u", g_fps.fps), fpsColor(g_fps.fps));
+            if (g_fps.state == FpsState::Paused) return add("FPS ", "Pause", cDim);
+            return false;
+        case kItFrameMs:
+            if (g_fps.state != FpsState::Ok || g_fps.frameMs <= 0.f) return false;
+            out.push_back({fmt("%.1f ms", g_fps.frameMs), cDim});
+            return true;
+        case kItCpu: return s.clocks && add("CPU ", fmt("%u", s.cpuMHz), cPurple);
+        case kItGpu: return s.clocks && add("GPU ", fmt("%u", s.gpuMHz), cBlue);
+        case kItRam: return s.clocks && add("RAM ", fmt("%u", s.emcMHz), cCyan);
+        case kItCpuLoad: return k.ok && add("CPU ", fmt("%u%%", v.partLoad[3] / 10), cPurple);
+        case kItGpuLoad: return k.ok && add("GPU ", fmt("%u%%", v.partLoad[2] / 10), cBlue);
+        case kItPower:
+            return k.ok && add("Verbr. ", fmt("%.1f W", std::abs(v.power[1]) / 1000.f), v.power[1] < 0 ? cWhite : cGreen);
+        case kItSoc: return s.soc && add("SoC ", fmt("%.0f°", s.socC), tempColor(s.socC));
+        case kItPcb: return s.pcb && add("PCB ", fmt("%.0f°", s.pcbC), tempColor(s.pcbC));
+        case kItSkin: return k.ok && add("Skin ", fmt("%.0f°", v.temps[2] / 1000.f), tempColorMilli(v.temps[2]));
+        case kItCpuTemp: return k.ok && add("CPU ", fmt("%.0f°", v.temps[5] / 1000.f), tempColorMilli(v.temps[5]));
+        case kItGpuTemp: return k.ok && add("GPU ", fmt("%.0f°", v.temps[6] / 1000.f), tempColorMilli(v.temps[6]));
+        case kItMemTemp: return k.ok && add("RAM ", fmt("%.0f°", v.temps[7] / 1000.f), tempColorMilli(v.temps[7]));
+        case kItFan: return s.fan && add("Lüfter ", fmt("%.0f%%", s.fanPct), fanColor(s.fanPct));
+        case kItBat:
+            return s.battery &&
+                   add("Akku ", fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct));
+        case kItBatTemp:
+            if (!s.batInfo) return false;
+            out.push_back({fmt("%.0f°", s.batC), tempColor(s.batC + 15.f)});
+            return true;
+        case kItLcd: return k.ok && v.realFreqs[4] && add("LCD ", fmt("%u Hz", v.realFreqs[4]), cWhite);
+        case kItMode: out.push_back({s.docked ? "TV" : "Handheld", cDim}); return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- pages "Sky-OC" and "Anzeige"
+
+void drawPageSky(Painter& p) {
+    const Sky& k = g_sky;
+    const SkyStable& v = k.v;
+    if (!k.ok) {
+        p.section("Sky OC", cCyan);
+        p.text("Sky OC (Plugin sky-clk) nicht gefunden", cDim);
+        p.text("sdmc:/kaihen/plugins/sky-clk", cFaint, 13);
+        return;
+    }
+    auto mhz = [](u32 hz) { return fmt("%u.%u MHz", hz / 1000000u, (hz / 100000u) % 10u); };
+    // three label/value pairs side by side, for the temperatures
+    auto tri = [&](const char* const lab[3], const s32 m[3]) {
+        const s32 colW = (p.w - 40) / 3;
+        for (int i = 0; i < 3; i++) {
+            const s32 cx = p.lx() + i * colW;
+            p.r->drawString(lab[i], false, cx, p.cy, 15, cDim);
+            p.r->drawString(fmt("%.1f°", m[i] / 1000.f), false, cx + 58, p.cy, 15, tempColorMilli(m[i]));
+        }
+        p.cy += 24;
+    };
+
+    p.section("Takt", cPurple);
+    p.row("CPU", mhz(v.realFreqs[0]) + fmt("   %.0f mV", v.voltages[2] / 1000.f), cWhite);
+    p.row("GPU", mhz(v.realFreqs[1]) + fmt("   %.0f mV", v.voltages[3] / 1000.f), cWhite);
+    p.row("RAM", mhz(v.realFreqs[2]) + fmt("   %u/%u mV", v.voltages[1] / 1000u, v.voltages[4] / 1000u), cWhite);
+
+    p.section("Last", cBlue);
+    p.row("CPU", fmt("%u %%", v.partLoad[3] / 10), cWhite, v.partLoad[3] / 1000.f, cPurple);
+    p.row("GPU", fmt("%u %%", v.partLoad[2] / 10), cWhite, v.partLoad[2] / 1000.f, cBlue);
+
+    p.section("Temperatur", cOrange);
+    static const char* const kTop[3] = {"SoC", "Platine", "Skin"};
+    static const char* const kBot[3] = {"CPU", "GPU", "RAM"};
+    const s32 top[3] = {v.temps[0], v.temps[1], v.temps[2]}, bot[3] = {v.temps[5], v.temps[6], v.temps[7]};
+    tri(kTop, top);
+    tri(kBot, bot);
+
+    p.section("Strom", cGreen, v.power[1] < 0 ? "Akku entlädt" : "lädt");
+    p.row("Jetzt", fmt("%.2f W", std::abs(v.power[0]) / 1000.f), cWhite);
+    p.row("Schnitt", fmt("%.2f W", std::abs(v.power[1]) / 1000.f), cWhite);
+    p.row("Akku", fmt("%u %%   %u mV   %.1f°", v.partLoad[4] / 1000u, v.voltages[6], v.temps[3] / 1000.f), cWhite);
+    p.row("SoC / LCD", fmt("%u mV   ", v.voltages[0] / 1000u) +
+                           (v.realFreqs[4] ? fmt("%u Hz", v.realFreqs[4]) : std::string("-")), cWhite);
+}
+
+void drawPageSelect(Painter& p) {
+    p.section("Anzeige", cCyan, "Mini     Leiste");
+    const s32 colMini = p.x + p.w - 128, colBar = p.x + p.w - 56;
+    const s32 rh = 20;
+    for (int it = 0; it < kItCount; it++) {
+        const bool sel = it == g_selRow;
+        if (sel) p.r->drawRoundedRect(p.lx() - 6, p.cy - 15, p.w - 32, rh, 5, Color(0x3, 0x5, 0x8, 0xC));
+        std::string name = kItems[it].name;
+        if (kItems[it].sky) name += "  (Sky OC)";
+        p.r->drawString(name, false, p.lx(), p.cy, 15, kItems[it].sky && !g_sky.ok ? cFaint : cWhite);
+        for (int col = 0; col < 2; col++) {
+            const bool on = (col == 0 ? g_cfg.miniItems : g_cfg.barItems) & (1u << it);
+            const s32 bx = col == 0 ? colMini : colBar;
+            if (sel && col == g_selCol) p.r->drawRoundedRect(bx - 4, p.cy - 15, 26, rh, 5, cBlue);
+            p.r->drawRoundedRect(bx, p.cy - 11, 18, 12, 6, on ? cGreen : cTrack);
+            p.r->drawCircle(on ? bx + 12 : bx + 6, p.cy - 5, 5, true, cWhite);
+        }
+        p.cy += rh;
+    }
+}
 
 // ---------------------------------------------------------------- Mini mode
 //
@@ -995,12 +1266,6 @@ bool isLaunchCombo(u64 keysDown, u64 keysHeld) {
     return (keysDown & combo) == combo || ((keysHeld & combo) == combo && (keysDown & combo) != 0);
 }
 
-// One line of the mini panel: label/value pairs in their colours
-struct Seg {
-    std::string text;
-    Color color;
-};
-
 class MiniGui : public tsl::Gui {
 public:
     MiniGui() { setMiniMode(true); }
@@ -1010,28 +1275,19 @@ public:
             // No frame draws a background here, so the full view's last frame would stay:
             // everything but the panel is transparent
             r->clearScreen();
-            const Stats& s = g_stats;
             std::vector<std::vector<Seg>> lines;
-            if (g_fps.state == FpsState::Ok)
-                lines.push_back({{"FPS ", cDim}, {fmt("%u", g_fps.fps), fpsColor(g_fps.fps)},
-                                 {g_fps.frameMs > 0.f ? fmt("  %.1f ms", g_fps.frameMs) : std::string(), cDim}});
-            else if (g_fps.state == FpsState::Paused)
-                lines.push_back({{"FPS ", cDim}, {"Pause", cDim}});
-            if (s.clocks)
-                lines.push_back({{"CPU ", cDim}, {fmt("%u", s.cpuMHz), cPurple}, {"  GPU ", cDim},
-                                 {fmt("%u", s.gpuMHz), cBlue}, {"  RAM ", cDim}, {fmt("%u", s.emcMHz), cCyan}});
-            std::vector<Seg> t;
-            if (s.soc) t.insert(t.end(), {{"SoC ", cDim}, {fmt("%.0f°", s.socC), tempColor(s.socC)}});
-            if (s.pcb) t.insert(t.end(), {{"  PCB ", cDim}, {fmt("%.0f°", s.pcbC), tempColor(s.pcbC)}});
-            if (s.fan) t.insert(t.end(), {{"  Lüfter ", cDim}, {fmt("%.0f%%", s.fanPct), fanColor(s.fanPct)}});
-            if (!t.empty()) lines.push_back(std::move(t));
-            std::vector<Seg> b;
-            if (s.battery)
-                b.insert(b.end(), {{"Akku ", cDim},
-                                   {fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct)}});
-            if (s.batInfo) b.insert(b.end(), {{fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)}});
-            b.push_back({s.docked ? "  TV" : "  Handheld", cDim});
-            lines.push_back(std::move(b));
+            for (int ln = 0; ln < kMiniLines; ln++) {
+                std::vector<Seg> l;
+                for (int it = 0; it < kItCount; it++) {
+                    if (kItems[it].line != ln || !(g_cfg.miniItems & (1u << it))) continue;
+                    std::vector<Seg> one;
+                    if (!itemSegs(it, one)) continue;
+                    if (!l.empty()) l.push_back({"  ", cDim});
+                    l.insert(l.end(), one.begin(), one.end());
+                }
+                if (!l.empty()) lines.push_back(std::move(l));
+            }
+            if (lines.empty()) lines.push_back({{"NX2 Monitor: nichts gewählt", cDim}});
 
             const s32 pad = 8, lh = 21, fs = 15;
             s32 wmax = 0;
@@ -1104,51 +1360,24 @@ public:
     tsl::elm::Element* createUI() override {
         return new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
             r->clearScreen();
-            const Stats& s = g_stats;
             std::vector<Seg> l;
-            auto sep = [&] { if (!l.empty()) l.push_back({"   |   ", cFaint}); };
-            {   // the time first
-                char buf[16] = {};
-                struct tm tmNow;
-                if (ult::formatTime(buf, sizeof(buf), "%H:%M", ult::localTime(time(nullptr), &tmNow)) > 0)
-                    l.push_back({buf, cWhite});
+            for (int it = 0; it < kItCount; it++) {
+                if (!(g_cfg.barItems & (1u << it))) continue;
+                std::vector<Seg> one;
+                if (!itemSegs(it, one)) continue;
+                if (!l.empty()) l.push_back({it == kItFrameMs || it == kItBatTemp ? "  " : "   |   ", cFaint});
+                l.insert(l.end(), one.begin(), one.end());
             }
-            if (g_fps.state == FpsState::Ok) {   // frame rate next to the time
-                sep();
-                l.insert(l.end(), {{"FPS ", cDim}, {fmt("%u", g_fps.fps), fpsColor(g_fps.fps)}});
-            }
-            {   // play time of the running game
-                const Game& g = g_game;
-                if (g.running && g.launchPosix && s.posix > g.launchPosix) {
-                    const u64 sec = s.posix - g.launchPosix;
-                    sep();
-                    l.insert(l.end(), {{"Spielzeit ", cDim}, {fmt("%lu:%02lu", sec / 3600, (sec / 60) % 60), cWhite}});
-                }
-            }
-            if (s.clocks) {
-                sep(); l.insert(l.end(), {{"CPU ", cDim}, {fmt("%u MHz", s.cpuMHz), cPurple}});
-                sep(); l.insert(l.end(), {{"GPU ", cDim}, {fmt("%u MHz", s.gpuMHz), cBlue}});
-                sep(); l.insert(l.end(), {{"RAM ", cDim}, {fmt("%u MHz", s.emcMHz), cCyan}});
-            }
-            if (s.soc || s.pcb) {
-                sep();
-                l.push_back({"TMP ", cDim});
-                if (s.soc) l.insert(l.end(), {{"SoC ", cFaint}, {fmt("%.0f°", s.socC), tempColor(s.socC)}});
-                if (s.pcb) l.insert(l.end(), {{s.soc ? "  PCB " : "PCB ", cFaint}, {fmt("%.0f°", s.pcbC), tempColor(s.pcbC)}});
-            }
-            if (s.fan) { sep(); l.insert(l.end(), {{"Lüfter ", cDim}, {fmt("%.0f%%", s.fanPct), fanColor(s.fanPct)}}); }
-            if (s.battery) {
-                sep();
-                l.insert(l.end(), {{"Akku ", cDim},
-                                   {fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct)}});
-                if (s.batInfo) l.push_back({fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)});
-            }
-            // (no TV/Handheld here: with the frame rate the line no longer fits the 1280 px frame)
 
-            const s32 fs = 16, W = static_cast<s32>(tsl::cfg::FramebufferWidth),
+            const s32 W = static_cast<s32>(tsl::cfg::FramebufferWidth),
                       H = static_cast<s32>(tsl::cfg::FramebufferHeight);
-            s32 tw = 0;
-            for (const Seg& sg : l) tw += r->getTextDimensions(sg.text, false, fs).first;
+            // a long selection gets a smaller font, so it still fits the 1280 px line
+            s32 fs = 16, tw = 0;
+            for (;; fs--) {
+                tw = 0;
+                for (const Seg& sg : l) tw += r->getTextDimensions(sg.text, false, fs).first;
+                if (tw <= W - 16 || fs <= 11) break;
+            }
             r->drawRect(0, 0, W, H, Color(0x0, 0x0, 0x0, 0xB));
             s32 cx = std::max<s32>(8, (W - tw) / 2);
             const s32 cy = (H + fs) / 2 - 2;
@@ -1194,13 +1423,43 @@ bool MonitorGui::handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogS
         saveSettings();
         return true;
     }
-    if (keysDown & KEY_DRIGHT && g_cfg.page != 1) {
-        g_cfg.page = 1;
+    if (g_cfg.page == 3) {   // the page "Anzeige"
+        if (keysDown & KEY_DUP) {
+            g_selRow = (g_selRow + kItCount - 1) % kItCount;
+            return true;
+        }
+        if (keysDown & KEY_DDOWN) {
+            g_selRow = (g_selRow + 1) % kItCount;
+            return true;
+        }
+        if (keysDown & KEY_DRIGHT) {
+            g_selCol = 1;
+            return true;
+        }
+        if (keysDown & KEY_DLEFT) {
+            if (g_selCol == 1) g_selCol = 0;
+            else {
+                g_cfg.page = 2;
+                saveSettings();
+            }
+            return true;
+        }
+        if (keysDown & KEY_A) {
+            u32& set = g_selCol == 0 ? g_cfg.miniItems : g_cfg.barItems;
+            set ^= 1u << g_selRow;
+            saveSettings();
+            return true;
+        }
+        return keysDown & (KEY_DUP | KEY_DDOWN);
+    }
+    if (keysDown & KEY_DRIGHT && g_cfg.page < kPages - 1) {
+        g_cfg.page++;
+        if (g_cfg.page == 3) g_selCol = 0;
         saveSettings();
         return true;
     }
-    if (keysDown & KEY_DLEFT && g_cfg.page != 0) {
-        g_cfg.page = 0;
+    if (keysDown & KEY_DLEFT && g_cfg.page > 0) {
+        g_cfg.page--;
         saveSettings();
         return true;
     }
@@ -1215,7 +1474,15 @@ public:
         refresh(false);
         logLine("first refresh done");
     }
+    // Hidden, the overlay reads nothing: it must hold nothing either. A handle kept to a game
+    // that then closes keeps its process from going away, and starting a game froze the console.
+    void onHide() override {
+        logLine("hidden: game process released");
+        fpsDropProcess();
+        skyClose();
+    }
     void exitServices() override {
+        skyClose();
         fpsClose();
         closeServices();
     }
