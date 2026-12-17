@@ -1143,7 +1143,7 @@ public:
                                    {fmt("%u%%%s", s.batteryPct, s.charging ? "+" : ""), batteryColor(s.batteryPct)}});
                 if (s.batInfo) l.push_back({fmt("  %.0f°", s.batC), tempColor(s.batC + 15.f)});
             }
-            sep(); l.push_back({s.docked ? "TV" : "Handheld", cDim});
+            // (no TV/Handheld here: with the frame rate the line no longer fits the 1280 px frame)
 
             const s32 fs = 16, W = static_cast<s32>(tsl::cfg::FramebufferWidth),
                       H = static_cast<s32>(tsl::cfg::FramebufferHeight);
