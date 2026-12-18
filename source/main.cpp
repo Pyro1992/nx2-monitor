@@ -78,11 +78,12 @@ const char* const kMiniPosName[] = {"oben", "unten", "Leiste oben"};
 // The values the mini panel and the bar can show (the page "Anzeige" picks them)
 enum Item {
     kItTime, kItPlay, kItFps, kItFrameMs, kItCpu, kItCpuLoad, kItGpu, kItGpuLoad, kItRam, kItPower,
-    kItSoc, kItPcb, kItSkin, kItCpuTemp, kItGpuTemp, kItMemTemp, kItFan, kItBat, kItBatTemp, kItLcd, kItMode, kItCount
+    kItSoc, kItPcb, kItSkin, kItCpuTemp, kItGpuTemp, kItMemTemp, kItFan, kItBat, kItBatTemp, kItLcd, kItMode, kItGameCpu, kItCount
 };
 constexpr u32 bit(Item i) { return 1u << i; }
 constexpr u32 kMiniDefault = bit(kItFps) | bit(kItFrameMs) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) | bit(kItSoc) |
-                             bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp) | bit(kItMode);
+                             bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp) | bit(kItMode) |
+                             bit(kItGameCpu);
 constexpr u32 kBarDefault = bit(kItTime) | bit(kItFps) | bit(kItPlay) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) |
                             bit(kItSoc) | bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp);
 constexpr int kPages = 4;   // Monitor, Details, Sky-OC, Anzeige
@@ -317,6 +318,10 @@ void updateGame() {
 //   0x1c u32 frames in the last window (>= 1 s) = frames per second
 //   0x20 u64 frames presented          0x28 u64 tick of the last present
 //   0x30 u32[10] last frame times in ticks, ring; 0x58 u32 next ring slot
+//   (version 2 of kaiHEN main-sean-attach_fps e4975e1 adds after it: 0x5c windows,
+//    0x60 u32[4] each window's fps, 0x70 reserved; the part read here is unchanged)
+// 0x100 before it, at the start of the attach module's data, the core sampler's block
+// "HKCPULD1" (KaihenCpuLoad version 1, kaiHEN attach/source/fps.h): the game's cores' load.
 // The game's memory is read through RO, never with debug syscalls (not in the loader's policy).
 
 constexpr char kFpsMagic[8] = {'H', 'K', 'F', 'P', 'S', '0', '0', '1'};
@@ -337,6 +342,31 @@ struct FpsBlock {
     u32 ringNext;
 };
 static_assert(sizeof(FpsBlock) == 0x60);
+
+constexpr char kCpuMagic[8] = {'H', 'K', 'C', 'P', 'U', 'L', 'D', '1'};
+constexpr u64 kCpuBlockBefore = 0x100;   // the CPU block's distance before the FPS block
+constexpr int kCpuCores = 8;
+
+struct CpuBlock {
+    char magic[8];
+    u32 version;
+    u32 coreMask;               // the game's cores (of 0-7)
+    u32 seq;                    // odd while a core is written
+    u32 status;                 // 0: sampling
+    u64 idle[kCpuCores];        // idle ticks over the core's last window
+    u64 window[kCpuCores];      // that window, in ticks
+    u64 updated[kCpuCores];     // tick it was taken (0: never)
+};
+static_assert(sizeof(CpuBlock) == 0xd8);
+
+/// The game's cores' load from kaiHEN's attach module
+struct GameCpu {
+    bool ok = false;
+    int n = 0;                  // cores with a value
+    u8 core[kCpuCores] = {};    // their numbers
+    u8 pct[kCpuCores] = {};     // their load, %
+    u8 max = 0;                 // the busiest one
+} g_gcpu;
 
 enum class FpsState { NoGame, NoAccess, NoModule, Waiting, Paused, Ok };
 
@@ -359,6 +389,7 @@ struct FpsReader {
 } g_fr;
 
 void fpsDropProcess() {
+    g_gcpu = GameCpu{};
     if (g_fr.proc != INVALID_HANDLE) svcCloseHandle(g_fr.proc);
     g_fr.proc = INVALID_HANDLE;
     g_fr.block = 0;
@@ -435,6 +466,27 @@ bool fpsReadBlock(FpsBlock& b) {
     return true;   // a busy game: take the last read
 }
 
+// The core sampler visits the game's cores in turn, 100 ms each: a value older than 2 s is stale.
+void readGameCpu(u64 now, u64 freq) {
+    GameCpu c{};
+    CpuBlock b{};
+    if (g_fr.block >= kCpuBlockBefore &&
+        R_SUCCEEDED(kaihenReadApplicationMemory(&g_fr.ro, g_fr.proc, g_fr.block - kCpuBlockBefore, &b, sizeof(b))) &&
+        std::memcmp(b.magic, kCpuMagic, sizeof(kCpuMagic)) == 0 && b.version == 1 && b.status == 0) {
+        for (int i = 0; i < kCpuCores; i++) {
+            if (!(b.coreMask & (1u << i)) || !b.updated[i] || !b.window[i] || b.idle[i] > b.window[i]) continue;
+            if (now > b.updated[i] && now - b.updated[i] > 2 * freq) continue;
+            const u32 pct = static_cast<u32>(100 - b.idle[i] * 100 / b.window[i]);
+            c.core[c.n] = static_cast<u8>(i);
+            c.pct[c.n] = static_cast<u8>(pct);
+            c.max = std::max<u8>(c.max, c.pct[c.n]);
+            c.n++;
+        }
+        c.ok = c.n > 0;
+    }
+    g_gcpu = c;
+}
+
 void readFps() {
     Fps& s = g_fps;
     const u64 now = armGetSystemTick();
@@ -488,6 +540,7 @@ void readFps() {
         s.state = FpsState::NoModule;
         return;
     }
+    readGameCpu(now, freq);
     if (!(b.flags & kFpsPresenting) || b.frames == 0) {
         s.state = FpsState::Waiting;
         return;
@@ -522,7 +575,7 @@ const char* fpsWhy(FpsState st) {
     switch (st) {
         case FpsState::Paused: return "Pause";
         case FpsState::Waiting: return "wartet auf Bild";
-        case FpsState::NoModule: return "subsdk_fps fehlt (attach = 1?)";
+        case FpsState::NoModule: return "kein FPS-Modul (attach = 0?)";
         case FpsState::NoAccess: return "kein Zugriff";
         default: return "-";
     }
@@ -884,6 +937,13 @@ Color fpsColor(u32 fps) {
     if (fps >= target * 0.8f) return cYellow;
     return cRed;
 }
+// A core near 100 % limits the game (the busiest core counts)
+Color cpuLoadColor(u32 pct) {
+    if (pct >= 95) return cRed;
+    if (pct >= 80) return cOrange;
+    if (pct >= 60) return cYellow;
+    return cGreen;
+}
 Color fanColor(float pct) {
     if (pct >= 80.f) return cOrange;
     if (pct >= 50.f) return cYellow;
@@ -970,6 +1030,11 @@ void drawPageMonitor(Painter& p) {
                   f.fps / 60.f, fpsColor(f.fps));
         else
             p.row("FPS", fpsWhy(f.state), cDim);
+        if (g_gcpu.ok) {
+            std::string v;
+            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? "  %u%%" : "%u%%", g_gcpu.pct[i]);
+            p.row("Kerne", v, cWhite, g_gcpu.max / 100.f, cpuLoadColor(g_gcpu.max));
+        }
         p.row("Title-ID", g.titleId, cCyan);
         p.row("Build-ID", g.buildId.empty() ? na : g.buildId, cCyan);
     } else {
@@ -1134,6 +1199,7 @@ const ItemDef kItems[kItCount] = {
     {"Skin-Temp.", 4, true},     {"CPU-Temp.", 4, true},        {"GPU-Temp.", 4, true},
     {"RAM-Temp.", 4, true},      {"Lüfter", 4, false},          {"Akku", 5, false},
     {"Akku-Temp.", 5, false},    {"LCD Hz", 5, true},           {"TV/Handheld", 5, false},
+    {"Spiel-CPU (Kerne)", 2, false},
 };
 constexpr int kMiniLines = 6;
 
@@ -1199,6 +1265,12 @@ bool itemSegs(int it, std::vector<Seg>& out) {
             return true;
         case kItLcd: return k.ok && v.realFreqs[4] && add("LCD ", fmt("%u Hz", v.realFreqs[4]), cWhite);
         case kItMode: out.push_back({s.docked ? "TV" : "Handheld", cDim}); return true;
+        case kItGameCpu: {
+            if (!g_gcpu.ok) return false;
+            std::string v;
+            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? "/%u" : "%u", g_gcpu.pct[i]);
+            return add("Kerne ", v + "%", cpuLoadColor(g_gcpu.max));
+        }
     }
     return false;
 }
