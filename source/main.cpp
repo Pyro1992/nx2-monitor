@@ -1032,8 +1032,9 @@ void drawPageMonitor(Painter& p) {
             p.row("FPS", fpsWhy(f.state), cDim);
         if (g_gcpu.ok) {
             std::string v;
-            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? "  %u%%" : "%u%%", g_gcpu.pct[i]);
-            p.row("Kerne", v, cWhite, g_gcpu.max / 100.f, cpuLoadColor(g_gcpu.max));
+            // up to 6 cores: compact, and no bar (the values would run into it)
+            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? " %u" : "%u", g_gcpu.pct[i]);
+            p.row("Kerne", v + " %", cpuLoadColor(g_gcpu.max));
         }
         p.row("Title-ID", g.titleId, cCyan);
         p.row("Build-ID", g.buildId.empty() ? na : g.buildId, cCyan);
