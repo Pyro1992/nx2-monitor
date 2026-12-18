@@ -1033,7 +1033,7 @@ void drawPageMonitor(Painter& p) {
         if (g_gcpu.ok) {
             std::string v;
             // up to 6 cores: compact, and no bar (the values would run into it)
-            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? " %u" : "%u", g_gcpu.pct[i]);
+            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? " - %u" : "%u", g_gcpu.pct[i]);
             p.row("Kerne", v + " %", cpuLoadColor(g_gcpu.max));
         }
         p.row("Title-ID", g.titleId, cCyan);
@@ -1269,7 +1269,7 @@ bool itemSegs(int it, std::vector<Seg>& out) {
         case kItGameCpu: {
             if (!g_gcpu.ok) return false;
             std::string v;
-            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? "/%u" : "%u", g_gcpu.pct[i]);
+            for (int i = 0; i < g_gcpu.n; i++) v += fmt(i ? "-%u" : "%u", g_gcpu.pct[i]);
             return add("Kerne ", v + "%", cpuLoadColor(g_gcpu.max));
         }
     }
