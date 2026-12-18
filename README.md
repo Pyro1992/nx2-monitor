@@ -15,9 +15,11 @@ Made by Pyro1992 together with Claude (Anthropic).
 
 ![The bar (Leiste oben)](docs/bar.png)
 
-> **Not everything here is public yet.** Two parts come from builds that are **not
-> released**:
-> - **FPS** needs `subsdk_fps` from an unreleased kaiHEN developer build (see [FPS](#fps-needs-a-kaihen-attach-module-that-is-not-public-yet)).
+> **Not everything here is in a release yet.**
+> - **FPS and the game's core load** need kaiHEN's attach module with frame counting
+>   (`subsdk_fps`). It is public in [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen)
+>   `main-sean-attach_fps` (see [FPS](#fps-and-game-core-load-kaihens-attach-module)), but
+>   not in a kaiHEN release yet.
 > - **The Sky-OC page and every value marked `(Sky OC)`** (CPU / GPU load, power draw, skin /
 >   CPU / GPU / RAM temperature, voltages, display Hz) need Sky OC's `sky-clk` kaiHEN plugin
 >   for Switch 2, which is **not released yet** either.
@@ -33,7 +35,8 @@ Made by Pyro1992 together with Claude (Anthropic).
 **Full view**, four pages (D-pad left / right):
 
 - **Monitor:** running game (name and version from its control data, frame rate and frame
-  time, title ID, build ID);
+  time, load of each of the game's CPU cores as `34 - 27 - 24 - 20 - 8 - 9 %`, title ID,
+  build ID);
   CPU / GPU / RAM clocks, SoC and PCB temperature, battery temperature, fan speed and
   battery charge, each with a bar and the peak since the game started; TV or handheld.
 - **Details:** play time (this session, total, number of launches); battery voltage,
@@ -60,21 +63,22 @@ Both show what the page **Anzeige** picks.
 The Ultrahand open combo goes back from the mini mode to the full view. Settings are kept
 in `sdmc:/config/nx2-monitor/config.ini`. The UI is in German.
 
-### FPS (needs a kaiHEN attach module that is not public yet)
+### FPS and game core load (kaiHEN's attach module)
 
-The frame rate is counted **inside the game** by kaiHEN's attach module, in a build with
-frame counting (`subsdk_fps`). The overlay only reads the counter (a block `HKFPS001` in
-the game's memory) through RO's `ro:dmnt`. Colours follow the game's target: 30 in a
-30 fps game is green, drops turn yellow or red.
+The frame rate and the load of the game's CPU cores are counted **inside the game** by
+kaiHEN's attach module in its frame-counting build (`subsdk_fps`, by ppkantorski). The
+overlay only reads its two blocks in the game's memory (`HKCPULD1` for the cores,
+`HKFPS001` for the frames) through RO's `ro:dmnt`. Colours follow the game's target: 30 in
+a 30 fps game is green, drops turn yellow or red.
 
-> **Not public yet:** `subsdk_fps` comes from an **unreleased kaiHEN developer build**.
-> It is neither in a kaiHEN release nor in the kaiHEN / Ultrahand repositories. Without it
-> the overlay works as before and the FPS row says `subsdk_fps fehlt (attach = 1?)`.
+Builds of [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen) `main-sean-attach_fps`
+(tested: e4975e1) ship it as `sdmc:/kaihen/bin/attach/subsdk` and turn it on by default.
+With an older kaiHEN the overlay works as before and the FPS row says
+`subsdk_fps fehlt (attach = 1?)`.
 
-With such a build:
-
-1. `sdmc:/kaihen/bin/attach/subsdk` = the frame-counting module (`subsdk_fps` renamed).
-2. `sdmc:/kaihen/config/kaihen.ini`:
+1. `sdmc:/kaihen/bin/attach/subsdk` = the frame-counting module (in other builds:
+   `subsdk_fps` renamed).
+2. If your kaiHEN has it off, `sdmc:/kaihen/config/kaihen.ini`:
    ```ini
    [modules]
    attach = 1
@@ -97,6 +101,16 @@ The `fpsmod/` folder is an older attempt at counting frames from the overlay sid
   answer on Switch 2.
 
 Every value is read best effort: what a service does not give shows `-`.
+
+## What you need
+
+- A Switch 2 running **kaiHEN**, for example a build of
+  [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen) `main-sean-attach_fps`
+  (tested with e4975e1; it brings the attach module for FPS and core load).
+- **Ultrahand for Switch 2**: [nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader)
+  and [Ultrahand](https://github.com/ppkantorski/Ultrahand-Overlay) from their `nx2-develop`
+  branches, nx-ovlloader installed as a kaiHEN plugin.
+- Optional: Sky OC's `sky-clk` plugin for the Sky-OC values (not released for Switch 2 yet).
 
 ## Install
 
@@ -148,14 +162,20 @@ for the capture, which fails with it on). Press **R3** (right stick) while the o
 in any mode, to save its own picture as a BMP in `sdmc:/config/nx2-monitor/shots/`. The
 pictures above are made this way.
 
-## Thanks
+## Credits
 
-- **[ppkantorski](https://github.com/ppkantorski)** for Ultrahand and libultrahand on
-  Switch 2, the developer build with the frame-counting attach module, and a lot of help
+- **[ppkantorski](https://github.com/ppkantorski):** Ultrahand, libultrahand and
+  nx-ovlloader for Switch 2, kaiHEN's attach module with frame counting and core load
+  (`subsdk_fps`, the `HKFPS001` / `HKCPULD1` blocks this overlay reads), and a lot of help
   along the way.
-- The **[kaiHEN](https://github.com/ouncebrew/kaihen)** developers for kaiHEN and libkaihen.
-- The **[Sky OC](https://github.com/Horizon-OC/Sky-OC)** team for sky-clk and its plugin
+- **The kaiHEN developers** ([ouncebrew/kaihen](https://github.com/ouncebrew/kaihen):
+  kurumuz, ppkantorski, Eren Doğan, souldbminerr, Malev0, Hinoaaaaaf212, Azkali Manad and
+  everyone else): kaiHEN, RO's `ro:dmnt` and libkaihen.
+- **The [Sky OC](https://github.com/Horizon-OC/Sky-OC) team:** sky-clk and its plugin
   protocol.
+- **[WerWolv](https://github.com/WerWolv):** libtesla, the base of libultrahand.
+- **[masagrator](https://github.com/masagrator):** Status Monitor, the model for the
+  "Leiste oben" bar.
 
 ## License
 
