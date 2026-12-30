@@ -7,9 +7,9 @@
 // Mini mode (Y): a small panel that stays on screen in the game. X picks where: top, bottom,
 // or a bar of one line across the top edge (the overlay restarts itself with a 1280x30 frame).
 //
-// Frame rate: kaiHEN's attach module built with frame counting (sdmc:/kaihen/bin/attach/subsdk =
-// the dev build's subsdk_fps, "[modules] attach = 1") keeps a block "HKFPS001" in the game's
-// memory; the overlay finds it through RO's ro:dmnt and reads it (from NX2 FPS 0.1.1).
+// Frame rate and render size: counted inside the game by Lite Salt (ppkantorski, kaiHEN 1.0.0), or
+// before 1.0.0 the frame rate by kaiHEN's own attach module (subsdk_fps). Both keep a block "HKFPS001"
+// in the game's memory; the overlay finds it through RO's ro:dmnt and reads it (from NX2 FPS 0.1.1).
 //
 // Every value is read best-effort: a service the overlay cannot reach shows "-" and is not
 // asked again. Services stay open while the overlay runs; what belongs to a game (name,
@@ -78,12 +78,12 @@ const char* const kMiniPosName[] = {"oben", "unten", "Leiste oben"};
 // The values the mini panel and the bar can show (the page "Anzeige" picks them)
 enum Item {
     kItTime, kItPlay, kItFps, kItFrameMs, kItCpu, kItCpuLoad, kItGpu, kItGpuLoad, kItRam, kItPower,
-    kItSoc, kItPcb, kItSkin, kItCpuTemp, kItGpuTemp, kItMemTemp, kItFan, kItBat, kItBatTemp, kItLcd, kItMode, kItGameCpu, kItCount
+    kItSoc, kItPcb, kItSkin, kItCpuTemp, kItGpuTemp, kItMemTemp, kItFan, kItBat, kItBatTemp, kItLcd, kItMode, kItGameCpu, kItRes, kItCount
 };
 constexpr u32 bit(Item i) { return 1u << i; }
 constexpr u32 kMiniDefault = bit(kItFps) | bit(kItFrameMs) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) | bit(kItSoc) |
                              bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp) | bit(kItMode) |
-                             bit(kItGameCpu);
+                             bit(kItGameCpu) | bit(kItRes);
 constexpr u32 kBarDefault = bit(kItTime) | bit(kItFps) | bit(kItPlay) | bit(kItCpu) | bit(kItGpu) | bit(kItRam) |
                             bit(kItSoc) | bit(kItPcb) | bit(kItFan) | bit(kItBat) | bit(kItBatTemp);
 constexpr int kPages = 4;   // Monitor, Details, Sky-OC, Anzeige
@@ -93,6 +93,7 @@ struct Settings {
     int page = 0;              // full view page
     u32 miniItems = kMiniDefault, barItems = kBarDefault;
     bool onlyGame = true;      // mini panel and bar: only while a game is in front (off on HOME / no game)
+    bool skyOc = true;         // read Sky OC's values (sky-clk plugin through kaiHEN)
 } g_cfg;
 
 // Bar mode: started with this argument, the overlay's frame is one line across the screen
@@ -113,6 +114,7 @@ void loadSettings() {
         else if (std::sscanf(line, "mini_items=%x", &u) == 1) g_cfg.miniItems = u;
         else if (std::sscanf(line, "bar_items=%x", &u) == 1) g_cfg.barItems = u;
         else if (std::sscanf(line, "only_game=%d", &v) == 1) g_cfg.onlyGame = v != 0;
+        else if (std::sscanf(line, "sky_oc=%d", &v) == 1) g_cfg.skyOc = v != 0;
     }
     std::fclose(f);
 }
@@ -122,8 +124,8 @@ void saveSettings() {
     mkdir(kConfigDir, 0777);
     FILE* f = std::fopen(kConfigPath, "w");
     if (!f) return;
-    std::fprintf(f, "mini_pos=%d\npage=%d\nmini_items=%x\nbar_items=%x\nonly_game=%d\n", g_cfg.miniPos, g_cfg.page,
-                 g_cfg.miniItems, g_cfg.barItems, g_cfg.onlyGame ? 1 : 0);
+    std::fprintf(f, "mini_pos=%d\npage=%d\nmini_items=%x\nbar_items=%x\nonly_game=%d\nsky_oc=%d\n", g_cfg.miniPos, g_cfg.page,
+                 g_cfg.miniItems, g_cfg.barItems, g_cfg.onlyGame ? 1 : 0, g_cfg.skyOc ? 1 : 0);
     std::fclose(f);
 }
 
@@ -376,6 +378,31 @@ struct Fps {
     float frameMs = 0.f;
 } g_fps;
 
+// Lite Salt (ppkantorski) puts a second block 0x80 behind the frame-rate block: the sizes the game
+// draws at (source/core/res.h, version 4). kaiHEN's old counter has none there.
+constexpr char kResMagic[8] = {'G', 'A', 'M', 'R', 'E', 'S', '0', '1'};
+constexpr u64 kResBlockAfter = 0x80;
+
+struct ResSize {
+    u16 w, h;
+    u32 calls;
+};
+struct ResBlock {
+    char magic[8];
+    u32 version;
+    u32 status;
+    u32 seq;                    // odd while being written
+    u32 variables;
+    ResSize render[8];          // depth targets
+    ResSize viewport[8];
+};
+static_assert(sizeof(ResBlock) == 0x98);
+
+/// The size the game draws at; 0 while unknown
+struct GameRes {
+    u32 w = 0, h = 0;
+} g_res;
+
 struct FpsReader {
     Service ro{};
     bool roOpen = false;
@@ -390,6 +417,7 @@ struct FpsReader {
 
 void fpsDropProcess() {
     g_gcpu = GameCpu{};
+    g_res = GameRes{};
     if (g_fr.proc != INVALID_HANDLE) svcCloseHandle(g_fr.proc);
     g_fr.proc = INVALID_HANDLE;
     g_fr.block = 0;
@@ -404,8 +432,11 @@ void fpsClose() {
     g_fr.roOpen = false;
 }
 
-// The block sits near the start of the module's read-write data (0x100 in subsdk_fps): the
-// first bytes of every read-write code region are looked at (heap, alias and stack skipped).
+// The block sits near the start of a read-write code region: the first bytes of Lite Salt's core
+// (kaiHEN 1.0.0; the same layout), 0x100 into subsdk_fps (kaiHEN's attach
+// module, HOME Menu games), 0x1140 into kaiHEN's hbloader (homebrew, counted by libounce's frame
+// counter, main-frame-counter): the first 8 KB of every read-write code region are looked at (heap,
+// alias and stack skipped).
 u64 fpsFindBlock(Handle proc) {
     struct { u64 start, end; } skip[3] = {};
     const u32 kinds[3][2] = {{InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
@@ -416,7 +447,11 @@ u64 fpsFindBlock(Handle proc) {
         if (R_SUCCEEDED(svcGetInfo(&a, kinds[i][0], proc, 0)) && R_SUCCEEDED(svcGetInfo(&sz, kinds[i][1], proc, 0)))
             skip[i] = {a, a + sz};
     }
-    static u8 buf[0x400];
+    // on the heap, page aligned: a buffer in the overlay's own .bss can be in memory kaiHEN's RO cannot map
+    // for IPC (0.9.3/0.9.4: rc=0xd401, InvalidCurrentMemory, as soon as it grew to 8 KB)
+    constexpr size_t kScan = 0x2000;
+    static u8* buf = static_cast<u8*>(std::aligned_alloc(0x1000, kScan));
+    if (!buf) return 0;
     u64 addr = 0;
     int regions = 0, mutableRegions = 0;
     for (int guard = 0; guard < 4096; guard++) {
@@ -432,14 +467,28 @@ u64 fpsFindBlock(Handle proc) {
         regions++;
         if (mi.type == MemType_CodeMutable && (mi.perm & Perm_R) && mi.size >= sizeof(FpsBlock)) {
             mutableRegions++;
-            const size_t n = mi.size < sizeof(buf) ? mi.size : sizeof(buf);
-            if (R_SUCCEEDED(kaihenReadApplicationMemory(&g_fr.ro, proc, mi.addr, buf, n))) {
-                for (size_t off = 0; off + sizeof(FpsBlock) <= n; off += 8)
-                    if (std::memcmp(buf + off, kFpsMagic, sizeof(kFpsMagic)) == 0) {
-                        logLine("fps: block at 0x%lx (+0x%lx), %d regions", mi.addr + off, off, regions);
-                        return mi.addr + off;
-                    }
+            // read in 1 KB pieces, as 0.9.2 did (a larger read can be refused): a refused piece ends the region
+            // A page RO cannot map (kaiHEN's hbloader: its first read-write page, rc=0xd401) is skipped and
+            // left zero; the counter block is in the page after it (+0x1140).
+            const size_t want = mi.size < kScan ? mi.size : kScan;
+            std::memset(buf, 0, want);
+            size_t n = 0;
+            while (n < want) {
+                const size_t piece = want - n < 0x400 ? want - n : 0x400;
+                const Result rrc = kaihenReadApplicationMemory(&g_fr.ro, proc, mi.addr + n, buf + n, piece);
+                if (R_FAILED(rrc)) {
+                    if (!g_fr.logged) logLine("fps: read 0x%lx+0x%lx: rc=0x%x", mi.addr, n, rrc);
+                    n = (n + 0x1000) & ~static_cast<size_t>(0xfff);
+                    continue;
+                }
+                n += piece;
             }
+            if (n > want) n = want;
+            for (size_t off = 0; off + sizeof(FpsBlock) <= n; off += 8)
+                if (std::memcmp(buf + off, kFpsMagic, sizeof(kFpsMagic)) == 0) {
+                    logLine("fps: block at 0x%lx (+0x%lx), %d regions", mi.addr + off, off, regions);
+                    return mi.addr + off;
+                }
         }
         const u64 next = mi.addr + mi.size;
         if (next <= addr || next == 0) break;
@@ -485,6 +534,30 @@ void readGameCpu(u64 now, u64 freq) {
         c.ok = c.n > 0;
     }
     g_gcpu = c;
+}
+
+/// The most used size with a screen's shape: shadow maps and the like are square or odd
+bool pickSize(const ResSize (&sizes)[8], GameRes& out) {
+    u32 best = 0;
+    for (const ResSize& z : sizes) {
+        if (!z.calls || z.h < 270 || z.w * 10u < z.h * 15u || z.w * 10u > z.h * 24u || z.calls <= best) continue;
+        best = z.calls;
+        out = {z.w, z.h};
+    }
+    return best != 0;
+}
+
+void readGameRes() {
+    ResBlock b{};
+    if (R_FAILED(kaihenReadApplicationMemory(&g_fr.ro, g_fr.proc, g_fr.block + kResBlockAfter, &b, sizeof(b))) ||
+        std::memcmp(b.magic, kResMagic, sizeof(kResMagic)) != 0 || b.version != 4) {
+        g_res = GameRes{};
+        return;
+    }
+    if (b.seq & 1) return;   // the module is writing: the last value stays
+    GameRes res{};
+    if (!pickSize(b.render, res)) pickSize(b.viewport, res);
+    g_res = res;
 }
 
 void readFps() {
@@ -541,6 +614,7 @@ void readFps() {
         return;
     }
     readGameCpu(now, freq);
+    readGameRes();
     if (!(b.flags & kFpsPresenting) || b.frames == 0) {
         s.state = FpsState::Waiting;
         return;
@@ -575,7 +649,7 @@ const char* fpsWhy(FpsState st) {
     switch (st) {
         case FpsState::Paused: return "Pause";
         case FpsState::Waiting: return "wartet auf Bild";
-        case FpsState::NoModule: return "kein FPS-Modul (attach = 0?)";
+        case FpsState::NoModule: return "kein FPS-Zähler (Lite Salt?)";
         case FpsState::NoAccess: return "kein Zugriff";
         default: return "-";
     }
@@ -606,16 +680,45 @@ struct Sky {
 bool g_skyOk = false;   // g_skySrv is open
 Service g_skySrv{};
 
-Result skyOpen() {
-    Service ro{}, hen{};
+// The HEN session is opened once and kept while the overlay shows. RO, which hands it out, waits
+// for HEN meanwhile, and HEN waits for RO while it prepares a game's start: a new session every
+// second (up to 0.9.6) could meet such a start, and both waited forever (black screen, HOME
+// frozen, 2026-12-24). Asked over the kept session, HEN alone answers.
+Service g_hen{};
+bool g_henOk = false;
+u64 g_henRetryAt = 0;
+
+void henClose() {
+    if (g_henOk) serviceClose(&g_hen);
+    g_henOk = false;
+}
+
+// Called when the overlay starts, too: with "Nur im Spiel" the first read would come just as a
+// game starts.
+Result henOpen() {
+    if (g_henOk) return 0;
+    const u64 now = armGetSystemTick();
+    if (now < g_henRetryAt) return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    g_henRetryAt = now + 10 * armGetSystemTickFreq();
+    Service ro{};
     Result rc = kaihenGetRoSession(&ro);   // borrowed, not closed
     if (R_FAILED(rc)) return rc;
-    rc = kaihenOpenHomebrewSession(&ro, &hen);
+    rc = kaihenOpenHomebrewSession(&ro, &g_hen);
     if (R_FAILED(rc)) return rc;
+    g_henOk = true;
+    logLine("sky-clk: HEN session opened");
+    return 0;
+}
+
+Result skyOpen() {
+    const Result hrc = henOpen();
+    if (R_FAILED(hrc)) return hrc;
     HenPluginName name{};
     std::strncpy(name.name, "sky-clk", sizeof(name.name) - 1);
-    rc = henOpenPlugin(&hen, &name, &g_skySrv);
-    serviceClose(&hen);
+    const Result rc = henOpenPlugin(&g_hen, &name, &g_skySrv);
+    // a kernel result: the session itself is gone (HEN was reloaded). Another one says the
+    // plugin does not run: the session stays.
+    if (R_FAILED(rc) && R_MODULE(rc) == Module_Kernel) henClose();
     return rc;
 }
 
@@ -627,7 +730,10 @@ bool skyRead();
 /// came with a freeze on starting hbmenu.
 void readSky(bool want) {
     g_sky.ok = false;
-    if (!want) return;
+    if (!want || !g_cfg.skyOc) {
+        if (!g_cfg.skyOc) henClose();
+        return;
+    }
     g_sky.ok = skyRead();
     skyClose();
 }
@@ -1030,6 +1136,7 @@ void drawPageMonitor(Painter& p) {
                   f.fps / 60.f, fpsColor(f.fps));
         else
             p.row("FPS", fpsWhy(f.state), cDim);
+        if (g_res.w) p.row("Auflösung", fmt("%u x %u", g_res.w, g_res.h), cWhite);
         if (g_gcpu.ok) {
             std::string v;
             // up to 6 cores: compact, and no bar (the values would run into it)
@@ -1158,6 +1265,7 @@ public:
             static const char* const kPageName[kPages] = {"Monitor", "Details", "Sky-OC", "Anzeige"};
             const std::string hint =
                 g_cfg.page == 3 ? std::string("A: an/aus   Links/Rechts: Spalte   Y: Mini")
+                : g_cfg.page == 2 ? std::string("Links/Rechts: Seite   A: Auslesen ") + (g_cfg.skyOc ? "aus" : "an") + "   Y: Mini"
                                 : std::string("Links/Rechts: ") +
                                       (g_cfg.page > 0 ? kPageName[g_cfg.page - 1] : "") +
                                       (g_cfg.page > 0 && g_cfg.page < kPages - 1 ? " / " : "") +
@@ -1200,7 +1308,7 @@ const ItemDef kItems[kItCount] = {
     {"Skin-Temp.", 4, true},     {"CPU-Temp.", 4, true},        {"GPU-Temp.", 4, true},
     {"RAM-Temp.", 4, true},      {"Lüfter", 4, false},          {"Akku", 5, false},
     {"Akku-Temp.", 5, false},    {"LCD Hz", 5, true},           {"TV/Handheld", 5, false},
-    {"Spiel-CPU (Kerne)", 2, false},
+    {"Spiel-CPU (Kerne)", 2, false}, {"Auflösung", 1, false},
 };
 constexpr int kMiniLines = 6;
 
@@ -1265,6 +1373,7 @@ bool itemSegs(int it, std::vector<Seg>& out) {
             out.push_back({fmt("%.0f°", s.batC), tempColor(s.batC + 15.f)});
             return true;
         case kItLcd: return k.ok && v.realFreqs[4] && add("LCD ", fmt("%u Hz", v.realFreqs[4]), cWhite);
+        case kItRes: return g_res.w && add("", fmt("%up", g_res.h), cWhite);
         case kItMode: out.push_back({s.docked ? "TV" : "Handheld", cDim}); return true;
         case kItGameCpu: {
             if (!g_gcpu.ok) return false;
@@ -1281,6 +1390,12 @@ bool itemSegs(int it, std::vector<Seg>& out) {
 void drawPageSky(Painter& p) {
     const Sky& k = g_sky;
     const SkyStable& v = k.v;
+    if (!g_cfg.skyOc) {
+        p.section("Sky OC", cCyan);
+        p.text("Auslesen ist ausgeschaltet", cDim);
+        p.text("A: einschalten", cWhite);
+        return;
+    }
     if (!k.ok) {
         p.section("Sky OC", cCyan);
         p.text("Sky OC (Plugin sky-clk) nicht gefunden", cDim);
@@ -1327,7 +1442,7 @@ void drawPageSky(Painter& p) {
 void drawPageSelect(Painter& p) {
     p.section("Anzeige", cCyan, "Mini     Leiste");
     const s32 colMini = p.x + p.w - 128, colBar = p.x + p.w - 56;
-    const s32 rh = 20;
+    const s32 rh = 17;   // 23 values and two switches above the page dots
     for (int it = 0; it < kItCount; it++) {
         const bool sel = it == g_selRow;
         if (sel) p.r->drawRoundedRect(p.lx() - 6, p.cy - 15, p.w - 32, rh, 5, Color(0x3, 0x5, 0x8, 0xC));
@@ -1343,16 +1458,20 @@ void drawPageSelect(Painter& p) {
         }
         p.cy += rh;
     }
-    // the last row: one switch for both
-    p.cy += 6;
-    const bool sel = g_selRow == kItCount;
-    if (sel) p.r->drawRoundedRect(p.lx() - 6, p.cy - 15, p.w - 32, rh, 5, Color(0x3, 0x5, 0x8, 0xC));
-    p.r->drawString("Nur im Spiel (aus bei HOME / ohne Spiel)", false, p.lx(), p.cy, 15, cWhite);
-    const s32 bx = colBar;
-    if (sel) p.r->drawRoundedRect(bx - 4, p.cy - 15, 26, rh, 5, cBlue);
-    p.r->drawRoundedRect(bx, p.cy - 11, 18, 12, 6, g_cfg.onlyGame ? cGreen : cTrack);
-    p.r->drawCircle(g_cfg.onlyGame ? bx + 12 : bx + 6, p.cy - 5, 5, true, cWhite);
-    p.cy += rh;
+    // the last rows: one switch for both
+    p.cy += 4;
+    const std::pair<const char*, bool> both[2] = {{"Nur im Spiel (aus bei HOME / ohne Spiel)", g_cfg.onlyGame},
+                                                  {"Sky-OC-Werte auslesen", g_cfg.skyOc}};
+    for (int i = 0; i < 2; i++) {
+        const bool sel = g_selRow == kItCount + i, on = both[i].second;
+        if (sel) p.r->drawRoundedRect(p.lx() - 6, p.cy - 15, p.w - 32, rh, 5, Color(0x3, 0x5, 0x8, 0xC));
+        p.r->drawString(both[i].first, false, p.lx(), p.cy, 15, cWhite);
+        const s32 bx = colBar;
+        if (sel) p.r->drawRoundedRect(bx - 4, p.cy - 15, 26, rh, 5, cBlue);
+        p.r->drawRoundedRect(bx, p.cy - 11, 18, 12, 6, on ? cGreen : cTrack);
+        p.r->drawCircle(on ? bx + 12 : bx + 6, p.cy - 5, 5, true, cWhite);
+        p.cy += rh;
+    }
 }
 
 // ---------------------------------------------------------------- debug screenshot
@@ -1451,6 +1570,25 @@ int gameFront() {
     return ff.front == 0 ? 0 : 1;
 }
 
+/// The Album, or hbmenu (Sphaira) and what it starts in the Album's place. While an overlay is on
+/// screen, the vi2 backend chooses the picture behind it and knows only the game and the Home Menu:
+/// a program that draws for itself in the Album stays a grey picture until the overlay goes.
+bool albumRunning() {
+    constexpr u64 kAlbum = 0x040000000000100DULL;
+    u64 pid = 0;
+    return R_SUCCEEDED(pmdmntGetProcessId(&pid, kAlbum)) && pid != 0;
+}
+
+/// Takes the mini panel / bar off the screen altogether (an empty frame is not enough: the
+/// backend's choice of the picture behind it stays), or puts it back. Tesla still counts it as open.
+bool g_offScreen = false;
+void setOffScreen(bool off) {
+    if (off == g_offScreen) return;
+    g_offScreen = off;
+    logLine(off ? "panel off the screen: the Album is open" : "panel back on the screen");
+    uhBackendSetVisible(!off);
+}
+
 /// Whether the mini panel / bar shows now; checked every 250 ms. Going off lets go of the game.
 bool g_panelOff = false;
 bool panelOffNow() {
@@ -1458,9 +1596,11 @@ bool panelOffNow() {
     const u64 now = armGetSystemTick();
     if (now < s_next) return g_panelOff;
     s_next = now + armGetSystemTickFreq() / 4;
-    const bool off = g_cfg.onlyGame && gameFront() != 1;
+    const bool album = albumRunning();
+    const bool off = album || (g_cfg.onlyGame && gameFront() != 1);
+    setOffScreen(album);
     if (off && !g_panelOff) {
-        logLine("panel off: no game in front, game process released");
+        logLine("panel off: %s, game process released", album ? "Album open" : "no game in front");
         fpsDropProcess();
         skyClose();
     }
@@ -1556,6 +1696,7 @@ public:
     bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
         if (isShotKey(keysDown, keysHeld)) g_shotReq = true;
         if (isLaunchCombo(keysDown, keysHeld)) {
+            setOffScreen(false);
             setMiniMode(false);
             tsl::goBack();
             return true;
@@ -1642,6 +1783,7 @@ public:
         if (isShotKey(keysDown, keysHeld)) g_shotReq = true;
         if (isLaunchCombo(keysDown, keysHeld) && !m_leaving) {
             m_leaving = true;
+            setOffScreen(false);
             setMiniMode(false);
             relaunch(false);
         }
@@ -1652,6 +1794,13 @@ private:
     u64 m_next = 0;
     bool m_leaving = false;
 };
+
+void toggleSky() {
+    g_cfg.skyOc = !g_cfg.skyOc;
+    g_sky.ok = false;
+    saveSettings();
+    refresh(false);
+}
 
 bool MonitorGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) {
     if (isShotKey(keysDown, keysHeld)) {
@@ -1668,13 +1817,17 @@ bool MonitorGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, H
         saveSettings();
         return true;
     }
+    if (g_cfg.page == 2 && keysDown & KEY_A) {   // the page "Sky-OC"
+        toggleSky();
+        return true;
+    }
     if (g_cfg.page == 3) {   // the page "Anzeige"
         if (keysDown & KEY_DUP) {
-            g_selRow = (g_selRow + kItCount) % (kItCount + 1);
+            g_selRow = (g_selRow + kItCount + 1) % (kItCount + 2);
             return true;
         }
         if (keysDown & KEY_DDOWN) {
-            g_selRow = (g_selRow + 1) % (kItCount + 1);
+            g_selRow = (g_selRow + 1) % (kItCount + 2);
             return true;
         }
         if (keysDown & KEY_DRIGHT) {
@@ -1692,6 +1845,10 @@ bool MonitorGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, H
         if (keysDown & KEY_A && g_selRow == kItCount) {
             g_cfg.onlyGame = !g_cfg.onlyGame;
             saveSettings();
+            return true;
+        }
+        if (keysDown & KEY_A && g_selRow == kItCount + 1) {
+            toggleSky();
             return true;
         }
         if (keysDown & KEY_A) {
@@ -1721,6 +1878,7 @@ public:
     void initServices() override {
         logLine("---- nx2-monitor " APP_VERSION " start");
         loadSettings();
+        if (g_cfg.skyOc) henOpen();
         refresh(false);
         logLine("first refresh done");
     }
@@ -1730,9 +1888,11 @@ public:
         logLine("hidden: game process released");
         fpsDropProcess();
         skyClose();
+        henClose();
     }
     void exitServices() override {
         skyClose();
+        henClose();
         fpsClose();
         closeServices();
     }

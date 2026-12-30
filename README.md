@@ -15,14 +15,12 @@ Made by Pyro1992 together with Claude (Anthropic).
 
 ![The bar (Leiste oben)](docs/bar.png)
 
-> **Not everything here is in a release yet.**
-> - **FPS and the game's core load** need kaiHEN's attach module with frame counting
->   (`subsdk_fps`). It is public in [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen)
->   `main-sean-attach_fps` (see [FPS](#fps-and-game-core-load-kaihens-attach-module)), but
->   not in a kaiHEN release yet.
+> **Two things come from other projects.**
+> - **FPS and render resolution in games** need [Lite Salt](https://github.com/ppkantorski/Lite-Salt)
+>   by ppkantorski and kaiHEN 1.0.0 (see [FPS](#fps-and-resolution-lite-salt)).
 > - **The Sky-OC page and every value marked `(Sky OC)`** (CPU / GPU load, power draw, skin /
 >   CPU / GPU / RAM temperature, voltages, display Hz) need Sky OC's `sky-clk` kaiHEN plugin
->   for Switch 2, which is **not released yet** either.
+>   for Switch 2.
 >
 > Without them the overlay works; those values simply stay empty.
 
@@ -63,36 +61,32 @@ Both show what the page **Anzeige** picks.
 The Ultrahand open combo goes back from the mini mode to the full view. Settings are kept
 in `sdmc:/config/nx2-monitor/config.ini`. The UI is in German.
 
-### FPS and game core load (kaiHEN's attach module)
+### FPS and resolution (Lite Salt)
 
-The frame rate and the load of the game's CPU cores are counted **inside the game** by
-kaiHEN's attach module in its frame-counting build (`subsdk_fps`, by ppkantorski). The
-overlay only reads its two blocks in the game's memory (`HKCPULD1` for the cores,
-`HKFPS001` for the frames) through RO's `ro:dmnt`. Colours follow the game's target: 30 in
-a 30 fps game is green, drops turn yellow or red.
+The frame rate is counted **inside the game**. kaiHEN 1.0.0 no longer does that itself: the counter
+is now [Lite Salt](https://github.com/ppkantorski/Lite-Salt), a kaiHEN plugin by ppkantorski. The
+overlay only reads its two blocks in the game's memory (`HKFPS001` for the frames, `GAMRES01` for the
+sizes the game draws at) through RO's `ro:dmnt`. Colours follow the game's target: 30 in a 30 fps game
+is green, drops turn yellow or red.
 
-Builds of [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen) `main-sean-attach_fps`
-(tested: e4975e1) ship it as `sdmc:/kaihen/bin/attach/subsdk` and turn it on by default.
-With an older kaiHEN the overlay works as before and the FPS row says
-`subsdk_fps fehlt (attach = 1?)`.
+1. Install Lite Salt (`kaihen/plugins/lite-salt/` and `SaltySD/core.nso`).
+2. Leave `[modules] attach` in `sdmc:/kaihen/config/kaihen.ini` on (the default).
+3. Restart the console, then start the game.
 
-1. `sdmc:/kaihen/bin/attach/subsdk` = the frame-counting module (in other builds:
-   `subsdk_fps` renamed).
-2. If your kaiHEN has it off, `sdmc:/kaihen/config/kaihen.ini`:
-   ```ini
-   [modules]
-   attach = 1
-   ```
-   A game that crashes with the attach module can be left out with its own section,
-   for example `[game.0400f2c0115b6000]` + `attach = 0` (Zelda: Tears of the Kingdom).
-3. Restart kaiHEN (the ini is read at its start), then start the game.
+Without it the FPS row says `kein FPS-Zähler (Lite Salt?)`. The resolution is the size the game uses
+most for its 3D picture; games that set up their graphics in an unusual way show none.
+Homebrew needs no Lite Salt: kaiHEN's homebrew loader has a counter of its own.
+
+**Older kaiHEN builds** with the frame-counting attach module (`subsdk_fps`, ppkantorski's
+`main-sean-attach_fps`) still work and also give the load of the game's CPU cores (`Kerne`).
+kaiHEN 1.0.0 and Lite Salt do not publish that value, so the row stays away there. Never use
+`subsdk_fps` and Lite Salt together.
 
 The `fpsmod/` folder is an older attempt at counting frames from the overlay side. It is
 **research only, not built and not needed**: some stages of it hang the console.
 
 ### What it can't show (yet)
 
-- **Game resolution:** needs code inside the game.
 - **CPU / GPU load in %** (without Sky OC): nx-ovlloader runs the overlay on a single
   core, so the usual per-core idle sampling does not work.
 - **RAM usage:** `svcGetSystemInfo` is not allowed in nx-ovlloader's process under kaiHEN
@@ -104,9 +98,8 @@ Every value is read best effort: what a service does not give shows `-`.
 
 ## What you need
 
-- A Switch 2 running **kaiHEN**, for example a build of
-  [ppkantorski/kaihen](https://github.com/ppkantorski/kaihen) `main-sean-attach_fps`
-  (tested with e4975e1; it brings the attach module for FPS and core load).
+- A Switch 2 running **[kaiHEN](https://github.com/ouncebrew/kaihen) 1.0.0**.
+- Optional: [Lite Salt](https://github.com/ppkantorski/Lite-Salt) for FPS and resolution in games.
 - **Ultrahand for Switch 2**: [nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader)
   and [Ultrahand](https://github.com/ppkantorski/Ultrahand-Overlay) from their `nx2-develop`
   branches, nx-ovlloader installed as a kaiHEN plugin.
@@ -125,8 +118,7 @@ nothing while it runs.
 ## Build
 
 > The overlay itself builds with public parts only (the `kaihen.h` calls it uses are in the
-> released libkaihen package). Ultrahand for Switch 2 (`nx2-develop`) has no release yet,
-> and the FPS module above is not public.
+> libkaihen of kaiHEN 1.0.0).
 
 You need:
 
@@ -166,7 +158,7 @@ pictures above are made this way.
 
 - **[ppkantorski](https://github.com/ppkantorski):** Ultrahand, libultrahand and
   nx-ovlloader for Switch 2, kaiHEN's attach module with frame counting and core load
-  (`subsdk_fps`, the `HKFPS001` / `HKCPULD1` blocks this overlay reads), and a lot of help
+  (`subsdk_fps`), Lite Salt (the `HKFPS001` / `GAMRES01` blocks this overlay reads), and a lot of help
   along the way.
 - **The kaiHEN developers** ([ouncebrew/kaihen](https://github.com/ouncebrew/kaihen):
   kurumuz, ppkantorski, Eren Doğan, souldbminerr, Malev0, Hinoaaaaaf212, Azkali Manad and
